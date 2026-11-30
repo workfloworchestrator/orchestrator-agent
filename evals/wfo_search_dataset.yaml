@@ -116,6 +116,32 @@ cases:
       tool_name: aggregate
       contains:
       - '"total_count":3'
+- name: cumulative-count-per-year
+  inputs: show me a graph of the cumulative number of subscriptions per start year
+  metadata:
+    failure_modes:
+    - aggregation
+    - temporal-grouping
+    curation_note: '"Cumulative" is a running total, which the aggregate tool computes
+      itself with cumulative=true over a single temporal grouping; a plain per-year
+      count answers a different question (what each year added, not the total so far).
+      The seed has 1 subscription starting in 2025 and 4 in 2026, so the per-year
+      counts are 1 and 4 and the running totals 1 and 5; the 5 can only come from
+      a cumulative call. The date field path is discovered first.'
+  expected_output: null
+  evaluators:
+  - TrajectoryMatch:
+    - discover_filter_paths
+    - aggregate
+  - ArgumentCorrectness:
+      tool_name: aggregate
+      expected_arguments:
+        entity_type: SUBSCRIPTION
+        cumulative: true
+  - ToolResultContains:
+      tool_name: aggregate
+      contains:
+      - _cumulative":5
 - name: resolve-by-prefix
   inputs: show details for subscription aa1b2c3d
   metadata:

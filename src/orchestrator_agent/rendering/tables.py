@@ -36,6 +36,8 @@ from itertools import chain
 from math import fsum
 from typing import Any
 
+from orchestrator_agent.rendering.charts import is_cumulative
+
 ROW_CAP = 10
 TOTAL_LABEL = "**Total**"
 
@@ -85,10 +87,11 @@ def _totals_row(rows: list[dict[str, Any]], group_keys: list[str], metric_keys: 
 def _is_additive(name: str) -> bool:
     """Counts and sums add up across buckets; averages, minima, maxima and anything else do not.
 
-    Neither does a distinct count: a value present in two buckets would be counted twice.
+    Neither does a distinct count (a value present in two buckets would be counted twice) nor a running total
+    (each bucket already includes the ones before it).
     """
     lowered = name.lower()
-    return lowered.startswith(("count", "sum")) and "distinct" not in lowered
+    return lowered.startswith(("count", "sum")) and "distinct" not in lowered and not is_cumulative(lowered)
 
 
 def _total(values: Any) -> int | float:
