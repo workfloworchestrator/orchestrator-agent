@@ -499,6 +499,16 @@ class TestAggregateChart:
         assert [p.value for p in chart.points] == values
         assert f"line [{', '.join(map(str, values))}]" in (aggregate_to_mermaid(payload) or "")
 
+    @pytest.mark.parametrize(
+        "row",
+        [
+            pytest.param({"group_values": {"status": "active"}, "aggregations": {}}, id="empty-aggregations"),
+            pytest.param({"group_values": {"status": "active"}}, id="no-aggregations"),
+        ],
+    )
+    def test_buckets_without_any_aggregation_leave_nothing_to_chart(self, row):
+        assert aggregate_to_chart({"results": [row]}) is None
+
     def test_artifact_for_scalar_aggregate_stays_query_artifact(self):
         payload = {
             "query_id": "q-1",
