@@ -457,6 +457,58 @@ class TestAggregateChart:
         assert pie is not None and pie.kind == "pie"
         assert aggregate_to_chart({"results": []}) is None
 
+    @pytest.mark.parametrize(
+        ("aggregations", "metric", "values"),
+        [
+            pytest.param(
+                [{"count": 4, "count_cumulative": 4}, {"count": 3, "count_cumulative": 7}],
+                "count_cumulative",
+                [4, 7],
+                id="count",
+            ),
+            pytest.param(
+                [{"sum_gb": 10, "sum_gb_cumulative": 10}, {"sum_gb": 5, "sum_gb_cumulative": 15}],
+                "sum_gb_cumulative",
+                [10, 15],
+                id="sum",
+            ),
+            pytest.param(
+                [
+                    {"avg_gb": 2, "count": 4, "count_cumulative": 4},
+                    {"avg_gb": 3, "count": 3, "count_cumulative": 7},
+                ],
+                "count_cumulative",
+                [4, 7],
+                id="several-aggregations-prefers-a-cumulative-count",
+            ),
+        ],
+    )
+    def test_cumulative_request_plots_the_running_total_not_the_per_bucket_value(self, aggregations, metric, values):
+        # With ``cumulative=True`` core returns the per-bucket aggregation *and* its ``<name>_cumulative`` running
+        # total on every row. The caller asked for the running total, so that is the series that is drawn.
+        payload = {
+            "visualization": "line",
+            "results": [
+                {"group_values": {"start_date": year}, "aggregations": aggs}
+                for year, aggs in zip(("2025", "2026"), aggregations, strict=True)
+            ],
+        }
+        chart = aggregate_to_chart(payload)
+        assert chart is not None
+        assert chart.metric == metric
+        assert [p.value for p in chart.points] == values
+        assert f"line [{', '.join(map(str, values))}]" in (aggregate_to_mermaid(payload) or "")
+
+    @pytest.mark.parametrize(
+        "row",
+        [
+            pytest.param({"group_values": {"status": "active"}, "aggregations": {}}, id="empty-aggregations"),
+            pytest.param({"group_values": {"status": "active"}}, id="no-aggregations"),
+        ],
+    )
+    def test_buckets_without_any_aggregation_leave_nothing_to_chart(self, row):
+        assert aggregate_to_chart({"results": [row]}) is None
+
     def test_artifact_for_scalar_aggregate_stays_query_artifact(self):
         payload = {
             "query_id": "q-1",
@@ -540,6 +592,15 @@ class TestAggregateTable:
                 ],
                 "| k | count | COUNT_DISTINCT_customer |\n| --- | --- | --- |\n| a | 1 | 2 |\n| b | 3 | 4 |\n| **Total** | 4 |  |",
                 id="distinct-counts-are-not-summed",
+            ),
+            pytest.param(
+                [
+                    {"group_values": {"year": "2025"}, "aggregations": {"count": 4, "count_cumulative": 4}},
+                    {"group_values": {"year": "2026"}, "aggregations": {"count": 3, "count_cumulative": 7}},
+                ],
+                "| year | count | count_cumulative |\n| --- | --- | --- |\n| 2025 | 4 | 4 |\n| 2026 | 3 | 7 |\n"
+                "| **Total** | 7 |  |",
+                id="running-totals-are-not-summed",
             ),
         ],
     )

@@ -33,6 +33,9 @@ from typing import Any, Literal
 
 from orchestrator_agent.artifacts import ChartData, ChartPoint
 
+# Core names the running total of an aggregation after it: ``count`` -> ``count_cumulative``.
+CUMULATIVE_SUFFIX = "_cumulative"
+
 
 def aggregate_to_mermaid(payload: Any) -> str | None:
     """Render an ``aggregate`` tool result as Mermaid diagram source, or ``None`` when it is not a chart."""
@@ -99,15 +102,22 @@ def _label(group_values: dict[str, Any]) -> str:
 
 
 def _pick_aggregation(aggregations: dict[str, Any]) -> tuple[str, float | int] | None:
-    """The ``(metric_name, value)`` to plot — the sole aggregation, else a count, else the first."""
-    if not aggregations:
+    """The ``(metric_name, value)`` to plot — a running total, else the sole aggregation, else a count, else the first.
+
+    A call with ``cumulative=True`` makes core return each aggregation twice: per bucket (``count``) and as a
+    running total (``count_cumulative``). Only a request for running totals produces the latter, so when it is there
+    it is the series to draw — plotting the per-bucket column would show what each period added, not the total so far.
+    """
+    candidates = {key: value for key, value in aggregations.items() if is_cumulative(key)} or aggregations
+    if not candidates:
         return None
-    if len(aggregations) == 1:
-        return next(iter(aggregations.items()))
-    for key, value in aggregations.items():
-        if key.lower().startswith("count"):
-            return key, value
-    return next(iter(aggregations.items()))
+    first = next(iter(candidates.items()))
+    return next(((key, value) for key, value in candidates.items() if key.lower().startswith("count")), first)
+
+
+def is_cumulative(name: str) -> bool:
+    """Whether an aggregation column is the running total core adds (``<alias>_cumulative``) for ``cumulative=True``."""
+    return name.lower().endswith(CUMULATIVE_SUFFIX)
 
 
 def _group_key_names(rows: list[Any]) -> str:
@@ -153,4 +163,4 @@ def _xychart(title: str, metric: str, pairs: list[tuple[str, float | int]], seri
     return "\n".join(lines)
 
 
-__all__ = ["aggregate_to_chart", "aggregate_to_mermaid", "chart_to_mermaid"]
+__all__ = ["CUMULATIVE_SUFFIX", "aggregate_to_chart", "aggregate_to_mermaid", "chart_to_mermaid", "is_cumulative"]
