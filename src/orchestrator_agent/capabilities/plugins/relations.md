@@ -22,7 +22,9 @@ of the subscription, takes minutes and is not needed.
   (in_use_by) or what it *depends on* (depends_on). Ask for both when the question does not say.
 - Several subscriptions: ask for each one's relations; never fetch their domain models to compare them.
 - Terminated subscriptions are left out unless the user asks for the history.
-- Answer from the table: the subscriptions found, with their customer, product and status. When the list
-  says it is cut off, say so and offer to narrow it.
+- Answer from the table: the subscriptions found, with their customer, product and status. Each table is
+  preceded by a counts line (for example "in_use_by: 9 subscriptions (4 active, 5 terminated)"): quote that
+  line for the total and the number per status, and do not recount the rows yourself. When the list says it
+  is cut off, say so and offer to narrow it.
 - Only when the question is about values inside a subscription (a port's speed, a service's VLANs) is its
   domain model needed.

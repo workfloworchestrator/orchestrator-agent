@@ -26,6 +26,7 @@ The shaping (query, variables, rows, table) is plain functions over the response
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -57,6 +58,7 @@ _HEADINGS = {
 # Relations per direction. More is cut off and said so: a longer list is a question for ``search``/``export_query``.
 PAGE_SIZE = 100
 TERMINATED = "terminated"
+ACTIVE = "active"
 
 # Only the subscription's own scalar fields: selecting anything else makes core load the domain model.
 _QUERY_HEAD = """
@@ -166,14 +168,43 @@ def render_table(rows: Sequence[RelatedSubscription]) -> str:
     return "\n".join([header, *lines])
 
 
+def sort_rows(rows: Iterable[RelatedSubscription]) -> list[RelatedSubscription]:
+    """The rows by status (active first, then the other statuses by name), then by description."""
+    return sorted(
+        rows, key=lambda row: (row.status != ACTIVE, row.status, row.description.lower(), row.subscription_id)
+    )
+
+
+def status_counts(rows: Iterable[RelatedSubscription]) -> list[tuple[str, int]]:
+    """How many rows have each status, the most common first and equal counts by status name."""
+    return sorted(Counter(row.status or "unknown" for row in rows).items(), key=lambda item: (-item[1], item[0]))
+
+
+def counts_line(direction: str, rows: Sequence[RelatedSubscription], total: int) -> str:
+    """The line the answer quotes instead of counting the table: total, and the rows per status.
+
+    When core has more than the rows shown, the line says the list is cut off and that the per-status counts are of the
+    rows shown.
+    """
+    noun = "subscription" if total == 1 else "subscriptions"
+    per_status = ", ".join(f"{count} {status}" for status, count in status_counts(rows))
+    match (len(rows), total > len(rows)):
+        case (0, _):
+            return f"{direction}: 0 subscriptions"
+        case (_, True):
+            return f"{direction}: {total} {noun}, cut off at {len(rows)} (of those {len(rows)}: {per_status})"
+        case _:
+            return f"{direction}: {total} {noun} ({per_status})"
+
+
 def render_direction(direction: str, connection: Mapping[str, Any] | None) -> str:
-    """One direction's heading, count and table; its cut-off is said when core has more than the rows shown."""
+    """One direction's heading, counts line and table (active first); a cut-off list says so after the table."""
     rows, total = related_subscriptions(connection)
+    heading = f"## {_HEADINGS[direction]}\n{counts_line(direction, rows, total)}"
     if not rows:
-        return f"## {_HEADINGS[direction]}\nNone."
-    shown = f"{len(rows)} of {total}" if total > len(rows) else str(len(rows))
-    cut = " The list is cut off: use search to narrow it." if total > len(rows) else ""
-    return f"## {_HEADINGS[direction]}: {shown}\n{render_table(rows)}{cut}"
+        return heading
+    cut = "\nThe list is cut off: use search to narrow it." if total > len(rows) else ""
+    return f"{heading}\n{render_table(sort_rows(rows))}{cut}"
 
 
 def render_relations(subscription: Mapping[str, Any], directions: Iterable[str]) -> str:
@@ -248,6 +279,10 @@ def build_relations_toolset(post: Post = post_to_core) -> FunctionToolset[Any]:
         lightpaths); "depends_on" = the subscriptions this one is built on; "both" (default) = both tables.
         Terminated subscriptions are left out unless ``include_terminated`` is true. Lists are cut off at
         100 per direction, and the answer says so.
+
+        Each direction starts with a counts line such as "in_use_by: 9 subscriptions (4 active, 5 terminated)",
+        computed from the rows, which are sorted active first. Quote that line for any total or per-status
+        number: never count the table rows yourself.
         """
         return await subscription_relations(post, subscription_id, direction, include_terminated)
 
@@ -261,13 +296,17 @@ __all__ = [
     "build_query",
     "build_relations_toolset",
     "build_variables",
+    "counts_line",
     "directions_for",
     "graphql_url",
     "post_to_core",
     "relation_statuses",
     "related_subscription",
     "related_subscriptions",
+    "render_direction",
     "render_relations",
     "render_table",
+    "sort_rows",
+    "status_counts",
     "subscription_relations",
 ]
