@@ -13,13 +13,14 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import FunctionToolCallEvent, FunctionToolResultEvent, ToolCallPart, ToolReturnPart
 from structlog.testing import capture_logs
 
 from orchestrator_agent.artifacts import QueryArtifact, RenderedBlock
 from orchestrator_agent.rendering.tables import aggregate_to_markdown
 from orchestrator_agent.scratch import SavedFile, file_line
-from orchestrator_agent.turn import ConversationLocks, _run_model, _ToolRounds
+from orchestrator_agent.turn import ConversationLocks, RunIncompleteError, _run_model, _ToolRounds
 from tests.conftest import make_artifact_event, make_non_artifact_event, make_text_result_event, mock_event_stream
 
 
@@ -61,6 +62,63 @@ class TestConversationLocks:
             async with locks.turn("chat-1"):
                 raise RuntimeError("the run failed")
         assert not locks
+
+
+class TestSupersede:
+    """A turn that supersedes takes the place of the turns of its conversation that run or wait."""
+
+    @staticmethod
+    async def _run(locks: ConversationLocks, conversation: str, log: list[str], name: str, **kwargs: bool) -> None:
+        try:
+            async with locks.turn(conversation, **kwargs):
+                log.append(f"{name} started")
+                await asyncio.sleep(10)
+                log.append(f"{name} finished")
+        except asyncio.CancelledError:
+            log.append(f"{name} cancelled")
+            raise
+
+    @pytest.mark.parametrize("older", [1, 2, 3])
+    @pytest.mark.asyncio
+    async def test_the_newest_turn_cancels_the_older_ones_instead_of_queueing_behind_them(self, older: int):
+        locks, log = ConversationLocks(), list[str]()
+        tasks = [asyncio.create_task(self._run(locks, "chat", log, f"old{i}")) for i in range(older)]
+        await asyncio.sleep(0)  # the first holds the lock, the others wait for it
+
+        with capture_logs() as logs:
+            newest = asyncio.create_task(self._run(locks, "chat", log, "new", supersede=True))
+            await asyncio.wait_for(asyncio.wait(tasks, return_when=asyncio.ALL_COMPLETED), timeout=1)
+            await asyncio.sleep(0)
+            assert "new started" in log  # it starts as soon as the older ones are gone: nobody waited 10 s
+        assert all(task.cancelled() for task in tasks)
+        assert [e for e in logs if e["log_level"] == "warning"][0]["cancelled"] == older
+        newest.cancel()
+        await asyncio.gather(newest, return_exceptions=True)
+        assert not locks
+
+    @pytest.mark.asyncio
+    async def test_other_conversations_are_left_running(self):
+        locks, log = ConversationLocks(), list[str]()
+        other = asyncio.create_task(self._run(locks, "chat-2", log, "other"))
+        await asyncio.sleep(0)
+        newest = asyncio.create_task(self._run(locks, "chat-1", log, "new", supersede=True))
+        await asyncio.sleep(0)
+        assert not other.done() and log == ["other started", "new started"]
+        for task in (other, newest):
+            task.cancel()
+        await asyncio.gather(other, newest, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    async def test_without_supersede_a_new_turn_still_queues(self):
+        locks, log = ConversationLocks(), list[str]()
+        first = asyncio.create_task(self._run(locks, "chat", log, "first"))
+        await asyncio.sleep(0)
+        second = asyncio.create_task(self._run(locks, "chat", log, "second"))
+        await asyncio.sleep(0)
+        assert not first.done() and log == ["first started"]
+        for task in (first, second):
+            task.cancel()
+        await asyncio.gather(first, second, return_exceptions=True)
 
 
 def _block_event(text: str, *, total_results: int = 3) -> FunctionToolResultEvent:
@@ -151,6 +209,119 @@ class TestRunModelBlocks:
 
         expected = sum(text is not None for results in rounds for text in results)
         assert seen == ["aggregate"] * expected
+
+
+def _agent_ending(*events: Any, then: BaseException | None = None, hang: bool = False) -> MagicMock:
+    """An agent whose stream yields ``events`` and then fails with ``then``, or hangs (a model step that never ends)."""
+    agent = MagicMock()
+
+    async def _stream() -> AsyncIterator[Any]:
+        for event in events:
+            yield event
+        if then is not None:
+            raise then
+        if hang:
+            await asyncio.sleep(3600)
+
+    @asynccontextmanager
+    async def _run(*args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+        yield _stream()
+
+    agent.run_stream_events = MagicMock(side_effect=_run)
+    return agent
+
+
+_EMPTY_OUTPUT = UnexpectedModelBehavior("Exceeded maximum retries (1) for output validation")
+
+
+class TestRunModelEndsEarly:
+    """A run that ends without the model's answer returns what it gathered, marked incomplete; or raises."""
+
+    @pytest.mark.parametrize(
+        ("ending", "reason"),
+        [
+            pytest.param({"then": _EMPTY_OUTPUT}, "the model returned no usable answer", id="model-returns-nothing"),
+            pytest.param({"hang": True}, "the time limit of 0.05 seconds was reached", id="time-limit"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("rounds", "appended"),
+        [
+            pytest.param([["probe"], ["final"]], ["final"], id="blocks-of-the-last-round"),
+            pytest.param([["only"]], ["only"], id="one-block"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_the_gathered_results_follow_a_note_that_the_run_is_incomplete(
+        self, ending: dict[str, Any], reason: str, rounds: list[list[str | None]], appended: list[str]
+    ) -> None:
+        events = [event for results in rounds for event in _round_events(*results)]
+        agent = _agent_ending(*events, **ending)
+
+        output = await _run_model(agent, "q", MagicMock(), None, None, deadline=0.05)
+
+        note = f"Incomplete result: the run stopped because {reason}, so there is no summary."
+        assert output.startswith(note)
+        assert output.removeprefix(note).split("\n\n")[1:] == appended  # after the rest of the note: the blocks
+
+    @pytest.mark.parametrize(
+        ("ending", "reason"),
+        [
+            pytest.param({"then": _EMPTY_OUTPUT}, "the model returned no usable answer", id="model-returns-nothing"),
+            pytest.param({"hang": True}, "the time limit of 0.05 seconds was reached", id="time-limit"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "rounds",
+        [
+            pytest.param([], id="no-tool-calls"),
+            pytest.param([[None]], id="only-results-without-a-block"),
+            pytest.param([["~empty"]], id="only-an-empty-query-result"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_without_results_to_show_the_run_is_incomplete(
+        self, ending: dict[str, Any], reason: str, rounds: list[list[str | None]]
+    ) -> None:
+        events = [event for results in rounds for event in _round_events(*results)]
+
+        with pytest.raises(RunIncompleteError) as raised:
+            await _run_model(_agent_ending(*events, **ending), "q", MagicMock(), None, None, deadline=0.05)
+
+        assert raised.value.reason == reason
+
+    @pytest.mark.asyncio
+    async def test_the_artifacts_of_an_interrupted_run_have_gone_out_already(self) -> None:
+        seen: list[str] = []
+
+        async def on_artifact(part: ToolReturnPart) -> None:
+            seen.append(part.tool_name)
+
+        agent = _agent_ending(*_round_events("table"), hang=True)
+        await _run_model(agent, "q", MagicMock(), None, on_artifact, deadline=0.05)
+
+        assert seen == ["aggregate"]
+
+    @pytest.mark.parametrize("deadline", [None, 5.0])
+    @pytest.mark.asyncio
+    async def test_a_run_within_its_time_is_not_touched(self, deadline: float | None) -> None:
+        output = await _run_model(
+            _agent_streaming(*_round_events("table")), "q", MagicMock(), None, None, deadline=deadline
+        )
+
+        assert output == "The answer.\n\ntable"
+
+    @pytest.mark.asyncio
+    async def test_another_timeout_is_not_taken_for_the_time_limit(self) -> None:
+        agent = _agent_ending(then=TimeoutError("the model endpoint timed out"))
+
+        with pytest.raises(TimeoutError, match="model endpoint"):
+            await _run_model(agent, "q", MagicMock(), None, None, deadline=60)
+
+    @pytest.mark.asyncio
+    async def test_any_other_failure_still_propagates(self) -> None:
+        with pytest.raises(RuntimeError, match="boom"):
+            await _run_model(_agent_ending(then=RuntimeError("boom")), "q", MagicMock(), None, None, deadline=60)
 
 
 CONVERSATION = "2d2900fa-e77a-428c-a385-7f46cf16a457"
