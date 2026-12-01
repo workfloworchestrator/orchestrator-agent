@@ -23,6 +23,7 @@ from orchestrator_agent.relations import (
     build_query,
     build_relations_toolset,
     build_variables,
+    counts_line,
     directions_for,
     post_to_core,
     related_subscription,
@@ -31,6 +32,8 @@ from orchestrator_agent.relations import (
     render_direction,
     render_relations,
     render_table,
+    sort_rows,
+    status_counts,
     subscription_relations,
 )
 from orchestrator_agent.tool_names import SUBSCRIPTION_RELATIONS_TOOL
@@ -168,9 +171,9 @@ class TestRendering:
     @pytest.mark.parametrize(
         ("source", "expected_in", "expected_out"),
         [
-            (None, ["None."], ["| subscription_id"]),
-            (connection(node()), ["Used by", ": 1\n", OTHER], ["cut off"]),
-            (connection(node(), total=250), [": 1 of 250", "cut off"], []),
+            (None, ["in_use_by: 0 subscriptions"], ["| subscription_id"]),
+            (connection(node()), ["Used by", "in_use_by: 1 subscription (1 active)\n", OTHER], ["cut off"]),
+            (connection(node(), total=250), ["in_use_by: 250 subscriptions, cut off at 1", "cut off: use search"], []),
         ],
     )
     def test_direction_section(self, source, expected_in, expected_out):
@@ -184,12 +187,76 @@ class TestRendering:
         assert text.startswith(
             f"Subscription {SUB}: Service A over port X (Lightpath [LP], active, Example University)."
         )
-        assert text.index("Used by") < text.index("Depends on") and "None." in text
+        assert text.index("Used by") < text.index("Depends on") and "depends_on: 0 subscriptions" in text
 
     def test_answer_has_only_the_direction_asked(self):
         subscription = node(SUB, dependsOnSubscriptions=connection(node()))
         text = render_relations(subscription, ("depends_on",))
         assert "Depends on" in text and "Used by" not in text
+
+
+def rows_with(*statuses: str, description: str = "Service") -> list[RelatedSubscription]:
+    return [related_subscription(node(description=description, status=status)) for status in statuses]
+
+
+class TestCounts:
+    @pytest.mark.parametrize(
+        ("statuses", "total", "expected"),
+        [
+            # The production case: more terminated than active, in a table that lists the actives first.
+            (["ACTIVE"] * 4 + ["TERMINATED"] * 5, 9, "in_use_by: 9 subscriptions (5 terminated, 4 active)"),
+            # Equal counts are ordered by status name.
+            (
+                ["TERMINATED", "ACTIVE", "ACTIVE", "TERMINATED", "PROVISIONING"],
+                5,
+                "in_use_by: 5 subscriptions (2 active, 2 terminated, 1 provisioning)",
+            ),
+            (["ACTIVE"] * 3, 3, "in_use_by: 3 subscriptions (3 active)"),
+            (["ACTIVE"], 1, "in_use_by: 1 subscription (1 active)"),
+            ([], 0, "in_use_by: 0 subscriptions"),
+            # Cut off: the total is core's, the per-status counts are of the rows shown.
+            (
+                ["ACTIVE"] * 3 + ["TERMINATED"],
+                250,
+                "in_use_by: 250 subscriptions, cut off at 4 (of those 4: 3 active, 1 terminated)",
+            ),
+        ],
+    )
+    def test_counts_line(self, statuses, total, expected):
+        assert counts_line("in_use_by", rows_with(*statuses), total) == expected
+
+    def test_status_counts_most_common_first_then_by_name(self):
+        assert status_counts(rows_with("b", "a", "c", "c")) == [("c", 2), ("a", 1), ("b", 1)]
+
+    def test_a_row_without_a_status_is_counted_as_unknown(self):
+        assert status_counts([related_subscription({"subscriptionId": OTHER})]) == [("unknown", 1)]
+
+    def test_rows_are_sorted_by_status_with_active_first_then_description(self):
+        rows = [
+            related_subscription(node(description=description, status=status))
+            for status, description in [
+                ("TERMINATED", "a"),
+                ("ACTIVE", "z"),
+                ("PROVISIONING", "m"),
+                ("ACTIVE", "B"),
+                ("TERMINATED", "A"),
+            ]
+        ]
+        assert [(row.status, row.description) for row in sort_rows(rows)] == [
+            ("active", "B"),
+            ("active", "z"),
+            ("provisioning", "m"),
+            ("terminated", "a"),
+            ("terminated", "A"),
+        ]
+
+    def test_the_section_has_the_counts_before_the_table_in_sorted_order(self):
+        source = connection(
+            *(node(OTHER, description=f"s{i}", status=status) for i, status in enumerate(["TERMINATED", "ACTIVE"]))
+        )
+        text = render_direction("in_use_by", source)
+        assert text.index("in_use_by: 2 subscriptions (1 active, 1 terminated)") < text.index("| subscription_id")
+        assert text.index("| s1 |") < text.index("| s0 |")
 
 
 def poster(body: dict[str, Any]):
@@ -261,3 +328,6 @@ def test_the_relations_plugin_owns_the_tool_and_is_advertised():
     assert spec.advertise and spec.artifact is None and not spec.defer_loading
     # Prompts describe intent and do not name tools; they do say not to fetch a domain model for relations.
     assert SUBSCRIPTION_RELATIONS_TOOL not in spec.instructions and "domain model" in spec.instructions
+    # The counts line is quoted, not recounted.
+    assert "counts line" in spec.instructions and "recount" in spec.instructions
+    assert "never count" in (build_relations_toolset().tools[SUBSCRIPTION_RELATIONS_TOOL].description or "")
