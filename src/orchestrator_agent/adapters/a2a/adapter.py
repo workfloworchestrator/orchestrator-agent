@@ -79,7 +79,7 @@ from orchestrator_agent.persistence import PostgresStatePersistence
 from orchestrator_agent.scratch import conversation_folder
 from orchestrator_agent.settings import agent_settings
 from orchestrator_agent.state import FormInput
-from orchestrator_agent.turn import NO_RESULTS, ConversationLocks, OnArtifact, RunIncompleteError, run_turn
+from orchestrator_agent.turn import NO_RESULTS, ConversationLocks, OnArtifact, RunIncompleteError, request_key, run_turn
 
 if TYPE_CHECKING:
     from orchestrator_agent.agent import WFOAgent
@@ -167,13 +167,18 @@ class WFOAgentExecutor(AgentExecutor):
         return agent_settings.SCRATCH_DIR if self._headers(context).get(_SOURCE_HEADER) == _AGENT_SOURCE else None
 
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
-        """Run the turn. A newer turn of the conversation cancels this one, as a cancel of the task does."""
+        """Run the turn. A retry of this request (same conversation, same text) cancels it, as a cancel of the task does.
+
+        Other requests of the conversation (a planner sends several in parallel) queue behind each other instead.
+        A request without text (a form response carries its answer as data) is never taken for a retry.
+        """
         task_id = context.task_id or ""
         if context.call_context is not None:
             context.call_context.state[_TASK_ID_STATE_KEY] = task_id
         self._running.add(task_id)
         try:
-            async with self._locks.turn(self._conversation(context), supersede=True):
+            request = request_key(context.get_user_input())
+            async with self._locks.turn(self._conversation(context), supersede=bool(request), request=request):
                 await self._execute(context, event_queue)
         except asyncio.CancelledError:
             await self._stopped(context, event_queue)

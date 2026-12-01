@@ -539,6 +539,37 @@ class TestWFOAgentExecutorCancellation:
         await asyncio.gather(older, return_exceptions=True)
         assert not ex._running and not ex._cancel_requested
 
+    @pytest.mark.parametrize(
+        ("older_text", "newer_text", "older_is_cancelled"),
+        [
+            pytest.param("aggregate X", "aggregate X", True, id="retry-supersedes"),
+            pytest.param("aggregate  X ", "aggregate\nX", True, id="retry-with-other-whitespace-supersedes"),
+            pytest.param("aggregate X", "fetch subscription Y", False, id="parallel-different-request-queues"),
+        ],
+    )
+    @pytest.mark.asyncio
+    @patch("orchestrator.core.db.db")
+    async def test_only_a_retry_cancels_the_running_request_of_its_conversation(
+        self, _mock_db, older_text: str, newer_text: str, older_is_cancelled: bool
+    ):
+        agent = _ScriptedAgent({"hang": True}, {"text": "Newer answer"})
+        ex = WFOAgentExecutor(agent)
+        older_queue, newer_queue = EventQueueLegacy(), EventQueueLegacy()
+        older = asyncio.create_task(ex.execute(_context_of("chat-1", older_text), older_queue))
+        await asyncio.wait_for(agent.started.wait(), timeout=1)
+        newer = asyncio.create_task(ex.execute(_context_of("chat-1", newer_text), newer_queue))
+        await asyncio.sleep(0.05)
+
+        assert older.cancelled() is older_is_cancelled
+        assert newer.done() is older_is_cancelled  # a request that is not a retry waits for the one running
+        if not older_is_cancelled:
+            assert agent.calls == 1  # the newer one has not started
+            older.cancel()  # the run ends (here: by cancel) and the queued request goes on
+            await asyncio.gather(older, return_exceptions=True)
+            await asyncio.wait_for(newer, timeout=1)
+        assert _states(await _collect_events(newer_queue))[-1] == TaskState.TASK_STATE_COMPLETED
+        assert agent.calls == 2
+
     @pytest.mark.asyncio
     @patch("orchestrator.core.db.db")
     async def test_cancelling_a_task_stops_its_run_and_ends_it_as_canceled_once(self, _mock_db):
