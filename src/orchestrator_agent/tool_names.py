@@ -38,6 +38,8 @@ ABORT_WORKFLOW_PROCESS_TOOL = "abort_workflow_process"
 SUBSCRIPTION_WORKFLOWS_TOOL = "get_subscription_available_workflows"
 # Local (non-MCP) tool: the model hands a workflow start to the form-fill skill; not in ALL_TOOL_NAMES.
 START_WORKFLOW_FORM_TOOL = "start_workflow_form"
+# Local (non-MCP) tool: a subscription's in_use_by / depends_on tables from core's GraphQL API; not in ALL_TOOL_NAMES.
+SUBSCRIPTION_RELATIONS_TOOL = "subscription_relations"
 
 # Parameters of the workflow tools above, as their MCP schemas name them.
 # ``create_workflow`` is a path-plus-body endpoint in core with no request model to build its arguments from;
