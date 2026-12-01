@@ -20,7 +20,7 @@ from structlog.testing import capture_logs
 from orchestrator_agent.artifacts import QueryArtifact, RenderedBlock
 from orchestrator_agent.rendering.tables import aggregate_to_markdown
 from orchestrator_agent.scratch import SavedFile, file_line
-from orchestrator_agent.turn import ConversationLocks, RunIncompleteError, _run_model, _ToolRounds
+from orchestrator_agent.turn import ConversationLocks, RunIncompleteError, _run_model, _ToolRounds, request_key
 from tests.conftest import make_artifact_event, make_non_artifact_event, make_text_result_event, mock_event_stream
 
 
@@ -68,7 +68,7 @@ class TestSupersede:
     """A turn that supersedes takes the place of the turns of its conversation that run or wait."""
 
     @staticmethod
-    async def _run(locks: ConversationLocks, conversation: str, log: list[str], name: str, **kwargs: bool) -> None:
+    async def _run(locks: ConversationLocks, conversation: str, log: list[str], name: str, **kwargs: Any) -> None:
         try:
             async with locks.turn(conversation, **kwargs):
                 log.append(f"{name} started")
@@ -95,6 +95,70 @@ class TestSupersede:
         newest.cancel()
         await asyncio.gather(newest, return_exceptions=True)
         assert not locks
+
+    @pytest.mark.parametrize(
+        ("older_text", "newer_text", "superseded"),
+        [
+            pytest.param("aggregate X", "aggregate X", True, id="identical-request-supersedes"),
+            pytest.param("aggregate  X\n", " aggregate\tX", True, id="whitespace-normalised-identical-supersedes"),
+            pytest.param("aggregate X", "fetch subscription Y", False, id="different-request-queues"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_only_a_retry_of_the_same_request_supersedes(
+        self, older_text: str, newer_text: str, superseded: bool
+    ):
+        locks, log, release = ConversationLocks(), list[str](), asyncio.Event()
+
+        async def run(name: str, text: str, **kwargs: bool) -> None:
+            try:
+                async with locks.turn("chat", request=request_key(text), **kwargs):
+                    log.append(f"{name} started")
+                    await release.wait()
+                    log.append(f"{name} finished")
+            except asyncio.CancelledError:
+                log.append(f"{name} cancelled")
+                raise
+
+        older = asyncio.create_task(run("older", older_text))
+        await asyncio.sleep(0)
+        with capture_logs() as logs:
+            newer = asyncio.create_task(run("newer", newer_text, supersede=True))
+            await asyncio.sleep(0.01)
+        decisions = [e["decision"] for e in logs if "decision" in e]
+        assert decisions == (["superseded"] if superseded else ["queued"])
+        assert all("reason" in e for e in logs if "decision" in e)
+
+        release.set()
+        results = await asyncio.gather(older, newer, return_exceptions=True)
+        if superseded:
+            assert older.cancelled() and log == ["older started", "older cancelled", "newer started", "newer finished"]
+        else:  # both complete, one after the other
+            assert not any(results)
+            assert log == ["older started", "older finished", "newer started", "newer finished"]
+        assert not locks
+
+    @pytest.mark.asyncio
+    async def test_a_retry_supersedes_only_its_own_request_among_several_in_flight(self):
+        locks, log = ConversationLocks(), list[str]()
+        other = asyncio.create_task(self._run(locks, "chat", log, "other", request="fetch Y"))
+        await asyncio.sleep(0)
+        first = asyncio.create_task(self._run(locks, "chat", log, "first", request="aggregate X"))
+        await asyncio.sleep(0)
+        retry = asyncio.create_task(self._run(locks, "chat", log, "retry", supersede=True, request="aggregate X"))
+        await asyncio.sleep(0.01)
+        assert first.cancelled() and not other.done() and not retry.done()
+        for task in (other, retry):
+            task.cancel()
+        await asyncio.gather(other, first, retry, return_exceptions=True)
+        assert not locks
+
+    @pytest.mark.parametrize(
+        ("text", "key"),
+        [("a  b\n c", "a b c"), ("  ", ""), (None, ""), ("a b", "a b")],
+    )
+    def test_request_key_normalises_whitespace(self, text: str | None, key: str):
+        assert request_key(text) == key
 
     @pytest.mark.asyncio
     async def test_other_conversations_are_left_running(self):

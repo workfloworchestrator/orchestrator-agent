@@ -14,8 +14,8 @@
 """One turn of a conversation, as the protocol adapters that carry workflow forms run it.
 
 A2A and chat completions differ in how a request arrives and how the answer leaves. What happens in
-between is the same, and is here: one turn at a time per conversation (``ConversationLocks``; the newest
-request may instead take the place of an older one that is still running), and the agent run on the
+between is the same, and is here: one turn at a time per conversation (``ConversationLocks``; a retry of a
+request takes the place of the older attempt that is still running), and the agent run on the
 conversation's memory and open form, with the human's response as the form-fill skill's input
 (``run_turn``), within an optional time limit that ends it with the results it has gathered. Loading the state, reading the response out of the request, recording a
 stop and snapshotting stay with the adapter: they are its transport's, or must happen in its order.
@@ -78,52 +78,80 @@ class ConversationLocks:
     The state is loaded, changed and snapshotted per request, and a caller may send two messages for one
     conversation at once. A lock lives only while a turn of its conversation runs or waits.
 
-    A caller that gives up on a request (a timeout) and sends the next one for the same conversation leaves
-    the first turn running: queueing the new turn behind it makes it wait for an answer nobody reads any
-    more. A turn that ``supersede``s takes the place of the turns of its conversation that are still running
-    or waiting: they are cancelled, and it starts as soon as they have unwound.
+    A caller that gives up on a request (a timeout) and sends it again for the same conversation leaves the
+    first turn running: queueing the retry behind it makes it wait for an answer nobody reads any more. A
+    turn that ``supersede``s takes the place of the turns of its conversation that ask the same ``request``
+    and are still running or waiting: they are cancelled, and it starts as soon as they have unwound.
+
+    Only a retry supersedes. A conversation can legitimately have several different requests at once (a
+    planner that fans out in parallel shares one conversation between them); those do not cancel each other
+    but queue on the lock, one at a time, which keeps the conversation's memory consistent.
     """
 
     def __init__(self) -> None:
         self._locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._users: Counter[str] = Counter()
-        self._tasks: defaultdict[str, list[asyncio.Task[Any]]] = defaultdict(list)
+        self._tasks: defaultdict[str, list[tuple[asyncio.Task[Any], str]]] = defaultdict(list)
 
     def __len__(self) -> int:
         """The conversations with a turn running or waiting."""
         return len(self._users)
 
     @asynccontextmanager
-    async def turn(self, conversation: str, *, supersede: bool = False) -> AsyncGenerator[None, None]:
+    async def turn(
+        self, conversation: str, *, supersede: bool = False, request: str = ""
+    ) -> AsyncGenerator[None, None]:
+        """Hold the conversation for one turn.
+
+        ``request`` is what the turn asks, in a form that is equal for a retry of the same request (see
+        :func:`request_key`). With ``supersede``, the older turns of the conversation with an equal
+        ``request`` are cancelled; the others are queued behind.
+        """
         me = asyncio.current_task()
         if supersede:
-            self._cancel_others(conversation, me)
+            self._cancel_retried(conversation, me, request)
         self._users[conversation] += 1
         if me is not None:
-            self._tasks[conversation].append(me)
+            self._tasks[conversation].append((me, request))
         try:
             async with self._locks[conversation]:
                 yield
         finally:
             if me is not None:
-                self._tasks[conversation].remove(me)
+                self._tasks[conversation].remove((me, request))
             self._users[conversation] -= 1
             if not self._users[conversation]:
                 del self._users[conversation]
                 self._locks.pop(conversation, None)
                 self._tasks.pop(conversation, None)
 
-    def _cancel_others(self, conversation: str, me: asyncio.Task[Any] | None) -> None:
-        """Cancel the turns of ``conversation`` that run or wait, other than the one of ``me``."""
-        older = [task for task in self._tasks.get(conversation, []) if task is not me]
-        for task in older:
+    def _cancel_retried(self, conversation: str, me: asyncio.Task[Any] | None, request: str) -> None:
+        """Cancel the turns of ``conversation`` that run or wait on the same ``request``, other than the one of ``me``."""
+        others = [(task, asked) for task, asked in self._tasks.get(conversation, []) if task is not me]
+        retried = [task for task, asked in others if asked == request]
+        for task in retried:
             task.cancel()
-        if older:
+        if retried:
             logger.warning(
                 "A newer request supersedes the running turn(s) of the conversation: cancelled them",
                 conversation=conversation,
-                cancelled=len(older),
+                decision="superseded",
+                reason="the newer request is a retry: the same request text",
+                cancelled=len(retried),
             )
+        if len(others) > len(retried):
+            logger.info(
+                "A newer request of the conversation asks something else than the running turn(s): queued behind them",
+                conversation=conversation,
+                decision="queued",
+                reason="a different request text: not a retry, so the older turns keep running",
+                queued_behind=len(others) - len(retried),
+            )
+
+
+def request_key(text: str | None) -> str:
+    """The form of a request's text in which a retry equals the request it retries: whitespace-normalised."""
+    return " ".join((text or "").split())
 
 
 class RunIncompleteError(Exception):
@@ -352,4 +380,4 @@ async def _save(scratch: Path | None, part: ToolReturnPart) -> SavedFile | Skipp
         return None
 
 
-__all__ = ["NO_RESULTS", "ConversationLocks", "OnArtifact", "RunIncompleteError", "run_turn"]
+__all__ = ["NO_RESULTS", "ConversationLocks", "OnArtifact", "RunIncompleteError", "request_key", "run_turn"]
