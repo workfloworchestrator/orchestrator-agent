@@ -207,6 +207,36 @@ every user (mode `0644`), because the caller's sandbox may run under another uid
 file cannot be written (a read-only or full share), the agent logs an error with the conversation, the tool and the
 reason, and the answer is the one there would be without a scratch folder: whole tables and no file line.
 
+## Cancellation and time limit
+
+A model step takes minutes on a self-hosted model, and a calling agent gives up on a request after a timeout
+(kagent's remote-agent tool: 600 seconds). A run that nobody waits for any more is a cost, and when it holds the
+conversation's turn lock it also makes the caller's next request wait for it. The A2A route therefore stops a run
+when its answer is no longer wanted:
+
+| Cause | What happens |
+| --- | --- |
+| The client cancels the task (`CancelTask`) | The run is cancelled and the task ends as canceled |
+| The client of a streaming request, or of a request that does not return immediately, goes away before the answer | The agent sees it when the request ends with the task still working, logs `A2A client left before the answer: cancelling the task`, and cancels the task the same way |
+| A newer request for the same conversation arrives while an older one runs or waits | The older ones are cancelled (the newest wins), the log says `A newer request supersedes the running turn(s) of the conversation`, and the newer one starts at once instead of queueing behind them. Nothing of a cancelled turn is stored: the newer turn continues from the conversation as it was before |
+| The task reaches `A2A_TASK_DEADLINE_SECONDS` (default 540) | See below |
+
+Each cancelled run logs `A2A execute: Task cancelled` with its cause. A client that only polls for the task leaves no
+sign when it leaves; for it the time limit and the newer request are what end an abandoned run. Chat completions
+keep the queue: its turns of one conversation still run one after the other.
+
+A run also ends early when its model returns nothing usable after its retries (pydantic-ai's
+`UnexpectedModelBehavior`, for instance an empty answer after tool calls) and when it reaches the time limit. The
+limit is below the caller's timeout on purpose: the caller then gets an answer instead of giving up. What the task
+returns depends on what the run had gathered:
+
+- **Results gathered:** the task completes with the note `Incomplete result: the run stopped because …`, followed by
+  the rendered tables and charts of the last tool round that produced any (and their file lines when the scratch
+  space is on). Every artifact has gone out as an A2A artifact as it was found, as always. The conversation keeps its
+  earlier memory; this turn is not added to it.
+- **Nothing to show** (no tool call, or only results without a table or chart): the task fails with
+  `Task failed: <reason>, and no results were gathered.`
+
 ## Concurrency and the event loop
 
 Every request of a process runs on one asyncio event loop: the model calls and the calls to Core wait on the network
@@ -259,7 +289,8 @@ heavy request holds up only the requests of its own process; the others accept t
   exist* when it reaches another process than the one that created the task. Clients cannot be pinned to a worker
   inside a pod. The same holds for replicas of the agent behind one service without session affinity.
 - **Turn locks.** A2A and chat completions serialize the turns of one conversation with a lock in the memory of the
-  process. Two messages of one conversation in different processes load and store the state without it, and the last
+  process (A2A cancels the older turn of a conversation instead of queueing it, likewise only within the process).
+  Two messages of one conversation in different processes load and store the state without it, and the last
   one wins. A workflow start is not deduplicated across processes either.
 
 These keep their state in PostgreSQL and are safe with several processes: the AG-UI endpoint and the chats API, the

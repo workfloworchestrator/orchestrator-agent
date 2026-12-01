@@ -26,27 +26,47 @@ loop: for a caller that activated kagent's HITL extension, a stop of the skill g
 the human's response comes back as a message carrying the matching payload. No form is opened for any
 other caller.
 
+A task that nobody waits for any more is cancelled instead of left running (an LLM step takes minutes, and a
+run that goes on holds up the next request of its conversation): when the client of a request disconnects, when
+the client cancels the task, and when a newer request for the same conversation arrives (the newest wins). A
+task also ends, with the results it has gathered, when it reaches ``A2A_TASK_DEADLINE_SECONDS``.
+
 ``A2A_SKILLS`` is static A2A protocol metadata (the agent's advertised skills) and is
 unrelated to pydantic-ai capabilities — it just describes what the agent can do.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
-from collections.abc import Sequence
+from collections.abc import AsyncGenerator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import structlog
 from a2a.helpers import new_data_part, new_task, new_text_part
 from a2a.server.agent_execution import AgentExecutor, RequestContext
-from a2a.server.events import EventQueue
+from a2a.server.context import ServerCallContext
+from a2a.server.events import Event, EventQueue
 from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.routes import add_a2a_routes_to_fastapi, create_agent_card_routes, create_jsonrpc_routes
 from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
-from a2a.types import AgentCapabilities, AgentCard, AgentExtension, AgentInterface, Message, Part, TaskState
+from a2a.types import (
+    AgentCapabilities,
+    AgentCard,
+    AgentExtension,
+    AgentInterface,
+    CancelTaskRequest,
+    GetTaskRequest,
+    Message,
+    Part,
+    SendMessageRequest,
+    Task,
+    TaskState,
+)
 from a2a.utils.constants import PROTOCOL_VERSION_0_3, PROTOCOL_VERSION_1_0, TransportProtocol
+from a2a.utils.errors import A2AError
 from fastapi import FastAPI
 from google.protobuf import json_format
 from pydantic_ai.messages import ToolReturnPart
@@ -59,7 +79,7 @@ from orchestrator_agent.persistence import PostgresStatePersistence
 from orchestrator_agent.scratch import conversation_folder
 from orchestrator_agent.settings import agent_settings
 from orchestrator_agent.state import FormInput
-from orchestrator_agent.turn import NO_RESULTS, ConversationLocks, OnArtifact, run_turn
+from orchestrator_agent.turn import NO_RESULTS, ConversationLocks, OnArtifact, RunIncompleteError, run_turn
 
 if TYPE_CHECKING:
     from orchestrator_agent.agent import WFOAgent
@@ -81,6 +101,13 @@ _LINEAGE_HEADERS = ("x-kagent-root-context-id", "x-kagent-parent-context-id")
 # agent directly keeps whole tables.
 _SOURCE_HEADER = "x-kagent-source"
 _AGENT_SOURCE = "agent"
+
+# Where the executor leaves the id of the task it runs, on the state of the call it was given: the request
+# handler, which holds the same call, cancels the task by it when the client disconnects.
+_TASK_ID_STATE_KEY = "wfo_task_id"
+
+# The states of a task whose run is going on: not finished, and not paused for a human.
+_RUNNING_STATES = frozenset({TaskState.TASK_STATE_SUBMITTED, TaskState.TASK_STATE_WORKING})
 
 # Card-level tool description a consuming agent reads. The output-handling note covers only the
 # artifact-bearing replies (a result with a pre-rendered table/chart), not every tool call.
@@ -116,6 +143,8 @@ class WFOAgentExecutor(AgentExecutor):
         self.agent = agent
         self.transports: Sequence[A2AHitl] = (KagentHitl(),) if transports is None else transports
         self._locks = ConversationLocks()
+        self._running: set[str] = set()  # the tasks whose run is in progress
+        self._cancel_requested: set[str] = set()  # of those, the ones the client cancelled (the SDK wrote that)
 
     @staticmethod
     def _conversation(context: RequestContext) -> str:
@@ -138,8 +167,35 @@ class WFOAgentExecutor(AgentExecutor):
         return agent_settings.SCRATCH_DIR if self._headers(context).get(_SOURCE_HEADER) == _AGENT_SOURCE else None
 
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
-        async with self._locks.turn(self._conversation(context)):
-            await self._execute(context, event_queue)
+        """Run the turn. A newer turn of the conversation cancels this one, as a cancel of the task does."""
+        task_id = context.task_id or ""
+        if context.call_context is not None:
+            context.call_context.state[_TASK_ID_STATE_KEY] = task_id
+        self._running.add(task_id)
+        try:
+            async with self._locks.turn(self._conversation(context), supersede=True):
+                await self._execute(context, event_queue)
+        except asyncio.CancelledError:
+            await self._stopped(context, event_queue)
+            raise
+        finally:
+            self._running.discard(task_id)
+            self._cancel_requested.discard(task_id)
+
+    async def _stopped(self, context: RequestContext, event_queue: EventQueue) -> None:
+        """The task's run was cancelled: log it, and end the task as canceled unless the client's cancel did."""
+        task_id, context_id = context.task_id or "", context.context_id or ""
+        by_client = task_id in self._cancel_requested
+        logger.warning(
+            "A2A execute: Task cancelled",
+            task_id=task_id,
+            reason="the client cancelled the task" if by_client else "a newer request for the conversation, or a stop",
+        )
+        if not by_client:
+            try:
+                await TaskUpdater(event_queue, task_id, context_id).cancel()
+            except Exception:  # noqa: BLE001 - the queue may be closed already; the cancellation goes on regardless
+                logger.debug("A2A execute: cannot publish the cancellation", task_id=task_id, exc_info=True)
 
     async def _execute(self, context: RequestContext, event_queue: EventQueue) -> None:
         task_id = context.task_id or ""
@@ -188,6 +244,7 @@ class WFOAgentExecutor(AgentExecutor):
                 auth_token=auth_token,
                 on_artifact=self._publisher(updater),
                 scratch=await off_loop(conversation_folder, conversation, self._scratch_root(context)),
+                deadline=agent_settings.A2A_TASK_DEADLINE_SECONDS or None,
             )
 
             reply = state.form_reply
@@ -202,6 +259,17 @@ class WFOAgentExecutor(AgentExecutor):
             db.session.commit()
             await self._send(updater, final_output or NO_RESULTS, stop)
 
+        except asyncio.CancelledError:
+            db.session.rollback()  # nothing of a cancelled turn is kept
+            raise
+        except RunIncompleteError as incomplete:
+            db.session.rollback()
+            logger.warning("A2A execute: Task incomplete", task_id=task_id, reason=incomplete.reason)
+            await updater.failed(
+                message=updater.new_agent_message(
+                    parts=[new_text_part(f"Task failed: {incomplete.reason}, and no results were gathered.")]
+                )
+            )
         except Exception:
             db.session.rollback()
             logger.exception("A2A execute: Task failed", task_id=context.task_id)
@@ -231,6 +299,9 @@ class WFOAgentExecutor(AgentExecutor):
         return publish
 
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
+        """The client cancelled the task: end it as canceled. The SDK then cancels the run itself."""
+        if (task_id := context.task_id or "") in self._running:
+            self._cancel_requested.add(task_id)
         updater = TaskUpdater(event_queue, context.task_id or "", context.context_id or "")
         await updater.cancel()
 
@@ -240,6 +311,63 @@ class WFOAgentExecutor(AgentExecutor):
         metadata = json_format.MessageToDict(message.metadata) if message is not None else {}
         token = metadata.get("auth_token") or metadata.get("authToken")
         return str(token) if token else None
+
+
+class CancelOnDisconnectRequestHandler(DefaultRequestHandler):
+    """The SDK's request handler, that cancels a task whose client left before the answer.
+
+    The SDK lets a task run on when the client that sent the request goes away (a client may reconnect to it).
+    Here the client is a calling agent that timed out and will not come back for this task: it sends its next
+    request, and the run it abandoned would go on for minutes, producing an answer nobody reads. The SDK does
+    not raise the disconnect to the handler (its subscription swallows the cancellation and ends quietly), so a
+    request that has ended is checked instead: a task still *working* after the request that waited for it has
+    ended was abandoned, and is cancelled, in the background, through the SDK's own cancellation, so its run
+    and its state end the way a ``CancelTask`` ends them. A task that finished, or paused for input, is left.
+
+    A request that waits on the response (a stream, or a call that does not ask to return immediately) is
+    covered; a client that polls leaves no sign of leaving, and is handled by the time limit and by the newer
+    request.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._cancellations: set[asyncio.Task[None]] = set()
+
+    async def on_message_send(self, params: SendMessageRequest, context: ServerCallContext) -> Message | Task:
+        try:
+            return await super().on_message_send(params, context)
+        finally:
+            if not params.configuration.return_immediately:
+                self._cancel_if_abandoned(params, context)
+
+    async def on_message_send_stream(
+        self, params: SendMessageRequest, context: ServerCallContext
+    ) -> AsyncGenerator[Event, None]:
+        try:
+            async for event in super().on_message_send_stream(params, context):
+                yield event
+        finally:
+            self._cancel_if_abandoned(params, context)
+
+    def _cancel_if_abandoned(self, params: SendMessageRequest, context: ServerCallContext) -> None:
+        """Look, in the background, at the task the request ran, and cancel it when nobody waits for it."""
+        if not (task_id := context.state.get(_TASK_ID_STATE_KEY) or params.message.task_id):
+            return
+        check = asyncio.create_task(self._cancel_when_working(task_id, context), name=f"abandoned-task:{task_id}")
+        self._cancellations.add(check)
+        check.add_done_callback(self._cancellations.discard)
+
+    async def _cancel_when_working(self, task_id: str, context: ServerCallContext) -> None:
+        try:
+            task = await self.on_get_task(GetTaskRequest(id=task_id), context)
+            if task is None or task.status.state not in _RUNNING_STATES:
+                return
+            logger.warning("A2A client left before the answer: cancelling the task", task_id=task_id)
+            await self.on_cancel_task(CancelTaskRequest(id=task_id), context)
+        except A2AError as error:  # the task is finished already, or unknown: nothing is left to cancel
+            logger.debug("A2A abandoned task needs no cancel", task_id=task_id, reason=type(error).__name__)
+        except Exception:
+            logger.exception("A2A abandoned task could not be cancelled", task_id=task_id)
 
 
 class A2AAdapter:
@@ -274,7 +402,7 @@ class A2AAdapter:
             default_input_modes=["application/json"],
             default_output_modes=["text/markdown", "application/json"],
         )
-        self.request_handler = DefaultRequestHandler(
+        self.request_handler = CancelOnDisconnectRequestHandler(
             agent_executor=self.executor, task_store=InMemoryTaskStore(), agent_card=self.agent_card
         )
 

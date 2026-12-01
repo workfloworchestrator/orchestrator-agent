@@ -82,6 +82,15 @@ class AgentSettings(BaseSettings):
         "many seconds, and again for every further period the block lasts. 0 turns the watchdog off.",
     )
 
+    A2A_TASK_DEADLINE_SECONDS: float = Field(
+        default=540.0,
+        ge=0,
+        description="The longest an A2A task may run. When it is reached the run is cancelled and the task ends with "
+        "the tool results gathered so far, marked as incomplete (or fails when there are none). Keep it below the "
+        "timeout of the calling agent (kagent's remote-agent tool: 600 seconds), so the answer arrives before the "
+        "caller gives up. 0 turns the limit off.",
+    )
+
     SCRATCH_DIR: Path | None = Field(
         default=None,
         description="Root of the conversation scratch space on a volume shared with the agent that calls this one "

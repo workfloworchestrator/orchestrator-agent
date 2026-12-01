@@ -14,9 +14,10 @@
 """One turn of a conversation, as the protocol adapters that carry workflow forms run it.
 
 A2A and chat completions differ in how a request arrives and how the answer leaves. What happens in
-between is the same, and is here: one turn at a time per conversation (``ConversationLocks``), and the
-agent run on the conversation's memory and open form, with the human's response as the form-fill
-skill's input (``run_turn``). Loading the state, reading the response out of the request, recording a
+between is the same, and is here: one turn at a time per conversation (``ConversationLocks``; the newest
+request may instead take the place of an older one that is still running), and the agent run on the
+conversation's memory and open form, with the human's response as the form-fill skill's input
+(``run_turn``), within an optional time limit that ends it with the results it has gathered. Loading the state, reading the response out of the request, recording a
 stop and snapshotting stay with the adapter: they are its transport's, or must happen in its order.
 """
 
@@ -33,6 +34,7 @@ from uuid import UUID
 
 import structlog
 from orchestrator.core.db.models import AgentRunTable
+from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import (
     FunctionToolCallEvent,
     FunctionToolResultEvent,
@@ -59,6 +61,13 @@ logger = structlog.get_logger(__name__)
 
 NO_RESULTS = "No results"  # what an adapter answers when a run produced no text
 
+# What leads the answer of a run that ended before the model wrote one: the caller must not take the blocks that
+# follow for the complete answer.
+_INCOMPLETE_NOTE = (
+    "Incomplete result: the run stopped because {reason}, so there is no summary. The results below are what "
+    "the queries returned until then; treat them as partial."
+)
+
 # Called with each tool result that carries an artifact, as it happens (a transport that can deliver one).
 OnArtifact = Callable[[ToolReturnPart], Awaitable[None]]
 
@@ -68,27 +77,61 @@ class ConversationLocks:
 
     The state is loaded, changed and snapshotted per request, and a caller may send two messages for one
     conversation at once. A lock lives only while a turn of its conversation runs or waits.
+
+    A caller that gives up on a request (a timeout) and sends the next one for the same conversation leaves
+    the first turn running: queueing the new turn behind it makes it wait for an answer nobody reads any
+    more. A turn that ``supersede``s takes the place of the turns of its conversation that are still running
+    or waiting: they are cancelled, and it starts as soon as they have unwound.
     """
 
     def __init__(self) -> None:
         self._locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._users: Counter[str] = Counter()
+        self._tasks: defaultdict[str, list[asyncio.Task[Any]]] = defaultdict(list)
 
     def __len__(self) -> int:
         """The conversations with a turn running or waiting."""
         return len(self._users)
 
     @asynccontextmanager
-    async def turn(self, conversation: str) -> AsyncGenerator[None, None]:
+    async def turn(self, conversation: str, *, supersede: bool = False) -> AsyncGenerator[None, None]:
+        me = asyncio.current_task()
+        if supersede:
+            self._cancel_others(conversation, me)
         self._users[conversation] += 1
+        if me is not None:
+            self._tasks[conversation].append(me)
         try:
             async with self._locks[conversation]:
                 yield
         finally:
+            if me is not None:
+                self._tasks[conversation].remove(me)
             self._users[conversation] -= 1
             if not self._users[conversation]:
                 del self._users[conversation]
                 self._locks.pop(conversation, None)
+                self._tasks.pop(conversation, None)
+
+    def _cancel_others(self, conversation: str, me: asyncio.Task[Any] | None) -> None:
+        """Cancel the turns of ``conversation`` that run or wait, other than the one of ``me``."""
+        older = [task for task in self._tasks.get(conversation, []) if task is not me]
+        for task in older:
+            task.cancel()
+        if older:
+            logger.warning(
+                "A newer request supersedes the running turn(s) of the conversation: cancelled them",
+                conversation=conversation,
+                cancelled=len(older),
+            )
+
+
+class RunIncompleteError(Exception):
+    """The run ended without an answer (a time limit, or the model returned nothing usable) and gathered no results."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 async def run_turn(
@@ -105,6 +148,7 @@ async def run_turn(
     auth_token: str | None,
     on_artifact: OnArtifact | None = None,
     scratch: Path | None = None,
+    deadline: float | None = None,
 ) -> tuple[SearchState, str]:
     """Run the agent for one turn of ``thread``; the run's state and its answer.
 
@@ -116,6 +160,10 @@ async def run_turn(
 
     ``scratch`` is the conversation's scratch folder (see :mod:`orchestrator_agent.scratch`; its name is the
     conversation's id): the rows of the final tool round are saved there, and the answer names the files.
+
+    ``deadline`` is the longest the run may take, in seconds (None: no limit). A run that reaches it, or
+    that ends because the model returned nothing usable, answers with the results it has gathered, marked as
+    incomplete; with none to show it raises ``RunIncompleteError``.
     """
     deps = new_deps(user_input=user_input)
     deps.state.run_id = run_id
@@ -125,11 +173,13 @@ async def run_turn(
     deps.state.hitl = hitl
     deps.state.form_fill = prior_state.form_fill if prior_state is not None else None
     deps.state.form_input = form_input
+    # The memory the turn is snapshotted with when the run ends without a result of its own (see ``_run_model``).
+    deps.state.message_history = list(prior_state.message_history) if prior_state is not None else []
     # Multi-turn memory: the caller only needs to send the latest user turn.
     message_history = await off_loop(load_messages, prior_state.message_history if prior_state else [])
 
     with bind_outbound_token(auth_token):
-        output = await _run_model(agent, user_input, deps, message_history, on_artifact, scratch)
+        output = await _run_model(agent, user_input, deps, message_history, on_artifact, scratch, deadline)
     return deps.state, output
 
 
@@ -176,21 +226,16 @@ class _ToolRounds:
         return [part for part, _ in self.final_round()]
 
 
-async def _run_model(
+async def _stream(
     agent: "WFOAgent",
     user_input: str,
     deps: Any,
     message_history: list[ModelMessage] | None,
     on_artifact: OnArtifact | None,
-    scratch: Path | None = None,
+    tool_rounds: _ToolRounds,
 ) -> str:
-    """Stream one model run: artifacts go out as they happen; the prose plus rendered blocks is returned.
-
-    With a ``scratch`` folder, the rows of the results behind those blocks are saved there as well, and the
-    blocks are followed by what the calling agent needs to read them.
-    """
+    """Stream the run's events: artifacts go out as they happen, results are noted in ``tool_rounds``; the prose."""
     final_output = ""
-    tool_rounds = _ToolRounds()
     async with agent.run_stream_events(user_input, deps=deps, message_history=message_history) as events:
         async for event in events:
             match event:
@@ -209,12 +254,53 @@ async def _run_model(
                     pass
                 case _:
                     logger.debug("Agent run: event", event_type=type(event).__name__)
+    return final_output
+
+
+async def _run_model(
+    agent: "WFOAgent",
+    user_input: str,
+    deps: Any,
+    message_history: list[ModelMessage] | None,
+    on_artifact: OnArtifact | None,
+    scratch: Path | None = None,
+    deadline: float | None = None,
+) -> str:
+    """Stream one model run: artifacts go out as they happen; the prose plus rendered blocks is returned.
+
+    With a ``scratch`` folder, the rows of the results behind those blocks are saved there as well, and the
+    blocks are followed by what the calling agent needs to read them.
+
+    A run that reaches ``deadline`` (seconds; None: no limit), or whose model returns nothing usable once its
+    retries are used up, ends there: the answer is a note that it is incomplete followed by the blocks of the
+    results gathered so far, or ``RunIncompleteError`` when there are none.
+    """
+    final_output = ""
+    stopped: str | None = None
+    tool_rounds = _ToolRounds()
+    limit = asyncio.timeout(deadline)
+    try:
+        async with limit:
+            final_output = await _stream(agent, user_input, deps, message_history, on_artifact, tool_rounds)
+    except UnexpectedModelBehavior as exc:
+        logger.warning("Agent run ended without an answer: the model returned nothing usable", error=str(exc))
+        stopped = "the model returned no usable answer"
+    except TimeoutError:
+        if not limit.expired():
+            raise
+        logger.warning("Agent run ended without an answer: the time limit was reached", deadline_seconds=deadline)
+        stopped = f"the time limit of {deadline:g} seconds was reached"
     # Append chart/table blocks after the agent's prose. The agent only sees raw data (no ToolReturn.content
     # relay), so it just summarises — the adapter guarantees the block appears. Only the non-empty blocks of
     # the last round that produced any are appended: earlier rounds are the model probing (a schema, a
     # grouping over every location) on its way to the real query, and their tables would bury the answer.
     # ``on_artifact`` has already seen every artifact, so a client that renders them itself loses nothing.
-    if blocks := await _reply_blocks(tool_rounds, scratch):
+    blocks = await _reply_blocks(tool_rounds, scratch)
+    if stopped is not None:
+        if not blocks:
+            raise RunIncompleteError(stopped)
+        final_output = _INCOMPLETE_NOTE.format(reason=stopped)
+    if blocks:
         final_output = final_output.rstrip() + "\n\n" + "\n\n".join(blocks)
     return final_output
 
@@ -266,4 +352,4 @@ async def _save(scratch: Path | None, part: ToolReturnPart) -> SavedFile | Skipp
         return None
 
 
-__all__ = ["NO_RESULTS", "ConversationLocks", "OnArtifact", "run_turn"]
+__all__ = ["NO_RESULTS", "ConversationLocks", "OnArtifact", "RunIncompleteError", "run_turn"]
