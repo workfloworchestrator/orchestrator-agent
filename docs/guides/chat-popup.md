@@ -179,6 +179,36 @@ If something does not work:
 - **404 when opening a chat.** The chat no longer exists, or was started over another protocol. `/chats` lists and
   opens only popup chats (see the [Chats API reference](../reference/endpoints.md#chats-api)).
 
+## Page context
+
+The agent can know which page the user is on, so "which of these failed?" works on a list. The UI sends one AG-UI
+`context` entry with every turn: `{"description": "wfo_page", "value": "<json>"}`. The value is typed values only:
+
+```json
+{
+  "v": 1,
+  "page": "workflows",
+  "activeTab": "ACTIVE",
+  "focus": {"kind": "SUBSCRIPTION", "id": "<uuid>"},
+  "visible": [{"kind": "PROCESS", "ids": ["<uuid>"]}],
+  "filtered": true,
+  "pageIndex": 0, "pageSize": 15, "totalItems": 214,
+  "form": {"workflow": "modify_note", "subscriptionId": "<uuid>"}
+}
+```
+
+`page` and `activeTab` are enums, `kind` is core's `EntityType`, every ID is a UUID (at most 100 per kind and 200 in
+total), and `form.workflow` matches `^[a-z0-9_]{1,100}$`. All keys except `v` and `page` are optional.
+
+The UI never sends the URL, the search text, sort fields, labels or what the user typed in a form. Anyone can put
+those in a link, so they would let a link write into the model's prompt. The agent validates the entry against a strict
+schema and drops it whole on any unknown key, wrong type or size over the limits (12 KB). The chat then works as if no
+page was sent. The model reads only text the agent writes: a short hint with the page kind, tab, counts and, on a
+detail page, the focused UUID. The IDs of the visible entities come from the `current_page` tool, when the question needs
+them. Page context says what the user is looking at and grants nothing: every fetch uses the user's own token.
+
+Callers that send no `wfo_page` entry (A2A, LibreChat, chat completions) are unchanged: no hint, no tool.
+
 ## Next steps
 
 - See what the popup can do in the use cases:
