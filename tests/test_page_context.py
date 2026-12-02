@@ -119,7 +119,7 @@ def test_the_form_hint_never_carries_the_workflow_key_only_current_page_does():
         hint = describe(form, None, form_fill=fill)
         assert key not in hint and "ignore" not in hint and SUB in hint
     assert "start_workflow_form" not in describe(form, None)
-    assert "start_workflow_form" in describe(form, None, form_fill=True)
+    assert "start_workflow_form` with no arguments" in describe(form, None, form_fill=True)
     assert current_page_result(form, None)["form"]["workflow"] == key
 
 

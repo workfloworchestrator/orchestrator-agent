@@ -58,20 +58,28 @@ def build_handoff_toolset(
 
     @toolset.tool(name=START_WORKFLOW_FORM_TOOL)
     async def start_workflow_form(
-        ctx: RunContext[FormDeps], workflow_key: str, subscription_id: str | None = None
+        ctx: RunContext[FormDeps], workflow_key: str | None = None, subscription_id: str | None = None
     ) -> str:
         """Start the input form of a workflow for the caller's request.
 
-        Pick ``workflow_key`` from ``list_workflows`` — exactly as listed — by target (create / modify /
-        terminate) and the kind of thing the caller names; every value the workflow needs is asked by the
-        form itself, never by you. For a workflow on an existing subscription pass its ``subscription_id``
-        (from the request or earlier in the conversation). The form-fill skill then takes over: it shows the
+        When the caller has a workflow's start form open in the UI and wants help with it, call this with NO
+        arguments: the form on their screen is used. Otherwise pick ``workflow_key`` from ``list_workflows`` —
+        exactly as listed — by target (create / modify / terminate) and the kind of thing the caller names;
+        every value the workflow needs is asked by the form itself, never by you. For a workflow on an existing
+        subscription pass its ``subscription_id`` (from the request or earlier in the conversation). The
+        form-fill skill then takes over: it shows the
         user the form's questions and the start to approve, and starts the workflow. Its message replaces
         your answer, so after calling this reply with one short line and nothing else.
         """
         state = ctx.deps.state
         if not state.hitl:
             return NO_HITL
+        form = state.page.form if state.page is not None else None
+        if workflow_key is None and form is not None:  # the form the caller has open: what the UI reported, validated
+            workflow_key = form.workflow
+            subscription_id = subscription_id or (str(form.subscription_id) if form.subscription_id else None)
+        if workflow_key is None:
+            raise ModelRetry("Pass a workflow_key, exactly as list_workflows returns it: no start form is open.")
         if workflow_key not in await skill.workflows(call_core(ctx)):
             raise ModelRetry(f"Unknown workflow key {workflow_key!r}: pass a key exactly as list_workflows returns it.")
         state.form_fill = FormFillSession(

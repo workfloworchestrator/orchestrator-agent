@@ -95,16 +95,14 @@ def describe(page: WfoPage, view: PageView | None, *, form_fill: bool = False) -
         what = f"The user is on the {_OTHER[page.page]}"
     text = f"{what}."
     if page.form is not None:
-        # The workflow's key comes from the client: it is data for ``current_page``, never a word of the hint.
+        # The workflow's key comes from the client: it is data for ``current_page`` and the handoff, never a word of
+        # the hint. The handoff takes the open form's workflow itself, so the model has no key to guess.
         text += " A start form is open"
         if page.form.subscription_id is not None:
             text += f" on subscription {page.form.subscription_id}"
-        text += f"; its workflow is in `{CURRENT_PAGE_TOOL}`."
+        text += "."
         if form_fill:
-            text += (
-                f" To fill it with them, hand off with `{START_WORKFLOW_FORM_TOOL}`, using that workflow"
-                " only if `list_workflows` has it."
-            )
+            text += f" To help fill it, call `{START_WORKFLOW_FORM_TOOL}` with no arguments."
     if page.visible:
         text += f" For 'this', 'these' or 'the first one', call `{CURRENT_PAGE_TOOL}`."
     if view is not None:
