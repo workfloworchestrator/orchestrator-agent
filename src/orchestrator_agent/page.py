@@ -101,6 +101,14 @@ class Form(BaseModel):
     subscription_id: UUID | None = None
 
 
+# The entity a detail page is about.
+_FOCUS = {
+    PageKind.SUBSCRIPTION: EntityKind.SUBSCRIPTION,
+    PageKind.WORKFLOW: EntityKind.PROCESS,
+    PageKind.TASK: EntityKind.PROCESS,
+}
+
+
 class WfoPage(BaseModel):
     model_config = _CONFIG
 
@@ -121,6 +129,8 @@ class WfoPage(BaseModel):
             raise ValueError(f"more than {MAX_IDS_TOTAL} ids")
         if len({v.kind for v in self.visible}) != len(self.visible):
             raise ValueError("a kind is listed twice")
+        if self.focus is not None and _FOCUS.get(self.page) != self.focus.kind:
+            raise ValueError("focus does not belong to the page")
         return self
 
     def fingerprint(self) -> str:
@@ -138,12 +148,16 @@ def parse_page(context: Sequence[Any] | None) -> WfoPage | None:
         if getattr(entry, "description", None) != CONTEXT_DESCRIPTION:
             continue
         value = getattr(entry, "value", None)
-        if not isinstance(value, str) or len(value.encode()) > MAX_ENTRY_BYTES:
+        # By characters, not bytes: a lone surrogate (valid in JSON text) cannot be encoded, and must not raise here.
+        if not isinstance(value, str) or len(value) > MAX_ENTRY_BYTES:
             logger.debug("Dropping page context: not a string, or too large")
             return None
         try:
             return WfoPage.model_validate_json(value)
         except ValidationError as error:
             logger.debug("Dropping page context: invalid", errors=error.error_count())
+            return None
+        except ValueError:  # not valid JSON text at all
+            logger.debug("Dropping page context: unreadable")
             return None
     return None
