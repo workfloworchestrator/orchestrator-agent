@@ -138,6 +138,7 @@ development setting.
 | `OAUTH2_RESOURCE_SERVER_SECRET` | *(none)* | OAuth2 client secret for the outbound service-account grant |
 | `OAUTH2_TOKEN_URL` | *(none)* | OAuth2 token endpoint for outgoing client-credentials requests |
 | `LANGFUSE_ENABLED` | `false` | Enable Langfuse OpenTelemetry tracing. Requires the `langfuse` extra and the `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` / `LANGFUSE_HOST` environment variables |
+| `OTEL_ENABLED` | `false` | Export OpenTelemetry traces over OTLP, for example to a collector. Needs the `otel` extra (the `langfuse` extra contains the same packages) and is configured by the standard `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` variables. Ignored with a warning when `LANGFUSE_ENABLED` is set |
 
 The application reads the process environment, not `.env` automatically. See [Configuration](docs/reference/configuration.md)
 for the complete settings and [authentication setup](docs/guides/secure-agent.md) for identity forwarding and service accounts.
