@@ -82,6 +82,7 @@ See [Add domain context](../guides/domain-context.md).
 | Variable | Default | Description |
 | --- | --- | --- |
 | `LANGFUSE_ENABLED` | `false` | Send OpenTelemetry traces to Langfuse. Needs the `langfuse` extra and `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` and `LANGFUSE_HOST` |
+| `OTEL_ENABLED` | `false` | Export OpenTelemetry traces over OTLP, for example to a collector. Needs the `otel` extra (the `langfuse` extra contains the same packages) and is configured by the standard `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` variables. Ignored with a warning when `LANGFUSE_ENABLED` is set |
 
 See [How to configure authentication and authorization](../guides/secure-agent.md) and [How to trace the agent](../guides/tracing.md).
 

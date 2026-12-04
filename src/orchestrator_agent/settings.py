@@ -74,6 +74,12 @@ class AgentSettings(BaseSettings):
         description="Enable Langfuse OpenTelemetry tracing. Requires the 'langfuse' extra and the "
         "LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY / LANGFUSE_HOST environment variables.",
     )
+    OTEL_ENABLED: bool = Field(
+        default=False,
+        description="Export OpenTelemetry traces over OTLP, e.g. to a collector. Requires the 'otel' (or 'langfuse') "
+        "extra and is configured by the standard OTEL_EXPORTER_OTLP_* / OTEL_SERVICE_NAME / OTEL_RESOURCE_ATTRIBUTES "
+        "environment variables. Ignored with a warning when LANGFUSE_ENABLED is set.",
+    )
 
     EVENT_LOOP_STALL_SECONDS: float = Field(
         default=5.0,

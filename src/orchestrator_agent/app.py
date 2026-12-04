@@ -30,7 +30,7 @@ from orchestrator_agent.form_fill.widgets import CoreApi
 from orchestrator_agent.logs import configure_logging
 from orchestrator_agent.loop_watchdog import LoopWatchdog
 from orchestrator_agent.mcp_client import build_core_toolset, verify_tool_contract
-from orchestrator_agent.observability import configure_langfuse, shutdown_langfuse
+from orchestrator_agent.observability import configure_langfuse, configure_otel, shutdown_langfuse, shutdown_otel
 from orchestrator_agent.security import AuthMiddleware, create_auth_manager
 from orchestrator_agent.settings import agent_settings
 
@@ -45,6 +45,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     init_database(agent_settings)  # type: ignore[arg-type]  # AgentSettings has DATABASE_URI which is all init_database needs
 
     langfuse_client = configure_langfuse()
+    otel_provider = configure_otel()
 
     # A blocked event loop logs nothing and serves nothing: a thread beside it says where it is stuck.
     watchdog = (
@@ -104,6 +105,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     if langfuse_client is not None:
         shutdown_langfuse(langfuse_client)
+    if otel_provider is not None:
+        shutdown_otel(otel_provider)
 
     logger.info("Agent adapters stopped")
 
