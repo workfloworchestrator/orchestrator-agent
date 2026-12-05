@@ -97,6 +97,14 @@ class AgentSettings(BaseSettings):
         "caller gives up. 0 turns the limit off.",
     )
 
+    RESULT_TABLE_ROW_CAP: int = Field(
+        default=50,
+        ge=1,
+        description="The most rows of a search result the reply shows in its Markdown table. A longer result is cut "
+        "off with a 'Showing N of M' note. A caller that has to narrow a result down by title needs the rows "
+        "in the reply, so keep it high enough for that. Grouped aggregations are not capped.",
+    )
+
     SCRATCH_DIR: Path | None = Field(
         default=None,
         description="Root of the conversation scratch space on a volume shared with the agent that calls this one "
