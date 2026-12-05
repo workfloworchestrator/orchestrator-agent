@@ -94,6 +94,12 @@ See [How to configure authentication and authorization](../guides/secure-agent.m
 | `EVENT_LOOP_STALL_SECONDS` | `5` | Log a warning with the stack of the blocking code when the event loop of a process has not turned for this many seconds, and again for every further period the block lasts. `0` turns the watchdog off. See [Concurrency and the event loop](runtime.md#concurrency-and-the-event-loop) |
 | `A2A_TASK_DEADLINE_SECONDS` | `540` | The longest an A2A task may run. At the limit the run is cancelled and the task ends with the tool results gathered so far, marked as incomplete; with none it fails. Keep it below the caller's timeout (kagent's remote-agent tool waits 600 s). `0` turns the limit off. See [Cancellation and time limit](runtime.md#cancellation-and-time-limit) |
 
+## Result tables
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `RESULT_TABLE_ROW_CAP` | `50` | The most rows of a search result the reply shows in its table; a longer result is cut off with a `_Showing N of M._` note (the rows are still saved to the scratch file when that is on). Set it high enough for a caller to narrow a result down by title. Grouped aggregations are not capped |
+
 ## Conversation scratch space
 
 Off unless `SCRATCH_DIR` is set. When it is, the agent saves the rows of the final tool round of an A2A answer as CSV files, in a folder per conversation on a volume shared with the calling agent (only when an agent calls: the request header `x-kagent-source` is `agent`), so that agent's sandboxed Python can read them instead of having the model retype them. Only a conversation whose id is a UUID gets a folder: `<SCRATCH_DIR>/<conversation id>/`, with the id in lowercase and hyphenated. A file is `q-<query_id>.csv`, or `<tool>-<random>.csv` when the result has no query id.

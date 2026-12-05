@@ -8,6 +8,7 @@ from types import SimpleNamespace
 os.environ.setdefault("DATABASE_URI", "postgresql://test:test@localhost:5432/test")
 
 import pytest
+from pydantic import ValidationError
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import ModelRequest, ToolCallPart, ToolReturn, UserPromptPart
 from pydantic_ai.tools import ToolDefinition
@@ -30,6 +31,7 @@ from orchestrator_agent.capabilities.hooks import (
 from orchestrator_agent.capabilities.spec import PluginSpec
 from orchestrator_agent.rendering.charts import aggregate_to_chart, aggregate_to_mermaid
 from orchestrator_agent.rendering.tables import aggregate_to_markdown, search_to_markdown
+from orchestrator_agent.settings import AgentSettings, agent_settings
 from orchestrator_agent.tool_names import (
     AGGREGATE_TOOL,
     CREATE_WORKFLOW_TOOL,
@@ -697,11 +699,44 @@ class TestSearchTable:
         }
         assert "| Type | Title | ID |" in search_to_markdown(rows)
 
-    def test_row_cap_and_count(self):
-        rows = {"results": [{"entity_id": str(i), "entity_type": "SUBSCRIPTION", "title": f"S{i}"} for i in range(15)]}
+    @pytest.mark.parametrize(
+        ("cap", "total", "shown", "note"),
+        [
+            pytest.param(None, 49, 49, None, id="default-below-cap"),
+            pytest.param(None, 50, 50, None, id="default-at-cap"),
+            pytest.param(None, 51, 50, "_Showing 50 of 51._", id="default-above-cap"),
+            pytest.param(None, 120, 50, "_Showing 50 of 120._", id="default-far-above-cap"),
+            pytest.param(3, 2, 2, None, id="custom-below-cap"),
+            pytest.param(3, 3, 3, None, id="custom-at-cap"),
+            pytest.param(3, 15, 3, "_Showing 3 of 15._", id="custom-above-cap"),
+        ],
+    )
+    def test_row_cap_and_count(self, monkeypatch, cap, total, shown, note):
+        if cap is not None:
+            monkeypatch.setattr(agent_settings, "RESULT_TABLE_ROW_CAP", cap)
+        rows = {
+            "results": [{"entity_id": str(i), "entity_type": "SUBSCRIPTION", "title": f"S{i}"} for i in range(total)]
+        }
         md = search_to_markdown(rows)
-        assert md.count("| S") == 10  # capped at 10 data rows
-        assert "Showing 10 of 15" in md
+        assert md.count("| S") == shown
+        assert ("Showing" in md) == (note is not None)
+        assert note is None or md.endswith(note)
+
+    def test_default_row_cap_is_fifty(self):
+        assert AgentSettings().RESULT_TABLE_ROW_CAP == 50
+
+    def test_row_cap_is_read_from_the_environment(self, monkeypatch):
+        monkeypatch.setenv("RESULT_TABLE_ROW_CAP", "7")
+        assert AgentSettings().RESULT_TABLE_ROW_CAP == 7
+
+    def test_row_cap_must_be_positive(self, monkeypatch):
+        monkeypatch.setenv("RESULT_TABLE_ROW_CAP", "0")
+        with pytest.raises(ValidationError):
+            AgentSettings()
+
+    def test_has_more_note_below_the_cap(self):
+        rows = {"has_more": True, "results": [{"entity_id": "1", "entity_type": "SUBSCRIPTION", "title": "S1"}]}
+        assert "_Showing 1; more available" in search_to_markdown(rows)
 
     def test_no_rows_returns_none(self):
         assert search_to_markdown({"results": []}) is None
