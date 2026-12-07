@@ -120,6 +120,46 @@ That protocol uses `REASONING_*` events for reasoning.
 The agent's `/openapi.json` includes the artifact, interrupt and resume-payload models as component schemas,
 alongside the route schemas. It is protected by the same authentication middleware as the other non-public paths.
 
+### Page context
+
+A run can carry the page the user is on as one entry in `RunAgentInput.context`, with the description `wfo_page` and a
+JSON string as its value. The agent reads the first entry with that description and ignores all other `context`
+entries. For how the agent uses it, see [Page context](../explanation/page-context.md).
+
+```json
+{
+  "v": 1,
+  "page": "workflows",
+  "activeTab": "ACTIVE",
+  "visible": [{"kind": "PROCESS", "ids": ["<uuid>", "<uuid>"]}],
+  "filtered": true,
+  "pageIndex": 0,
+  "pageSize": 15,
+  "totalItems": 214
+}
+```
+
+| Key | Type | Values |
+| --- | --- | --- |
+| `v` | integer, required | `1` |
+| `page` | string, required | `start`, `subscriptions`, `subscription`, `workflows`, `workflow`, `tasks`, `task`, `new_workflow`, `new_task`, `metadata`, `settings` |
+| `activeTab` | string | `ACTIVE`, `COMPLETED`, `TERMINATED`, `TRANSIENT`, `ALL` |
+| `focus` | object | `{"kind": ..., "id": "<uuid>"}`, the entity of a detail page: `SUBSCRIPTION` on `subscription`, `PROCESS` on `workflow` and `task`; not allowed on other pages |
+| `visible` | array | `{"kind": ..., "ids": ["<uuid>", ...]}` per kind, in display order; each kind at most once |
+| `filtered` | boolean | `true` when a search filter is applied; the filter text is never sent |
+| `pageIndex` | integer | 0 to 1,000,000 |
+| `pageSize` | integer | 1 to 1,000 |
+| `totalItems` | integer | 0 to 1,000,000,000 |
+| `form` | object | `{"workflow": "<key>", "subscriptionId": "<uuid>"}`, the open start form; `workflow` matches `^[a-z0-9_]{1,100}$`, `subscriptionId` is optional |
+
+`kind` is one of Core's entity types: `SUBSCRIPTION`, `PROCESS`, `PRODUCT`, `PRODUCT_BLOCK`, `RESOURCE_TYPE`,
+`WORKFLOW`, `SCHEDULE`. `visible` holds at most 100 IDs per kind and 200 in total, and the value is at most 12 KB.
+
+Validation is strict: JSON types are not coerced, and an unknown key, a value of the wrong type or format, or a limit
+exceeded drops the whole entry. The run then continues without page context; no error is returned. A valid entry adds
+the `current_page` tool and a page hint to that run only; see
+[Loaded only on a turn with a page](../explanation/page-context.md#loaded-only-on-a-turn-with-a-page).
+
 ### Chats API
 
 These routes serve AG-UI threads only. They check ownership using the authenticated subject; a thread from another

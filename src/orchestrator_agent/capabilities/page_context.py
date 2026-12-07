@@ -16,9 +16,12 @@
 The UI reports the page as typed values (``orchestrator_agent.page``). This capability turns them into text, and
 the model only ever reads text written here: server-written sentences with enum labels, integers and UUIDs filled in.
 
+The capability is not part of the agent: the AG-UI worker adds it to a run only when that turn carries a valid
+``wfo_page`` entry. Other callers (A2A, LibreChat, completions, MCP) and turns without a page never load it. When a
+later turn of a thread has no page, pydantic-ai withdraws the earlier hint, so the model is not left with a stale page.
+
 - The **hint** (instructions, about 30 tokens) says which page it is and, on a detail page, the one focused UUID, so
-  the model can act without a round trip. It is empty when the caller sent no page (A2A, LibreChat, completions), so
-  those are unchanged.
+  the model can act without a round trip.
 - ``current_page()`` returns the validated page, including the IDs of the entities shown, on demand. They are not in
   every prompt: that costs tokens, and a prompt that changes with every page would not stay cached.
 
@@ -138,7 +141,10 @@ def build_toolset() -> FunctionToolset[Any]:
 
 
 class PageContext(AbstractCapability[Any]):
-    """The page the user is on: a hint in the prompt, and the ``current_page`` tool for the rest."""
+    """The page the user is on: a hint in the prompt, and the ``current_page`` tool for the rest.
+
+    Added per run, only for a turn whose state has a page (see the module docstring).
+    """
 
     def __init__(self) -> None:
         self.id = CAPABILITY_ID  # append-mode instructions are addressed by capability id + part name
@@ -165,9 +171,7 @@ class PageContext(AbstractCapability[Any]):
         return page_hint
 
     async def prepare_tools(self, ctx: RunContext[Any], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
-        """Hide ``current_page`` without a page; say how to fetch many IDs only when core's ``search`` can."""
-        if getattr(_state(ctx), "page", None) is None:
-            return [td for td in tool_defs if td.name != CURRENT_PAGE_TOOL]
+        """Say in ``current_page`` how to fetch many IDs at once, only when core's ``search`` can."""
         by_id = any(
             td.name == SEARCH_TOOL and "entity_ids" in (td.parameters_json_schema or {}).get("properties", {})
             for td in tool_defs

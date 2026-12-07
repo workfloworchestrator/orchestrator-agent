@@ -23,8 +23,6 @@ across all tools:
   not something each filtering plugin owns a copy of.
 - ``WriteToolGate`` — where the form-fill skill runs (A2A), core's write tools (start/resume/abort a
   workflow) are hidden from the model; writes happen only through the deterministic skill (``form_fill``).
-- ``PageContext`` — the page the user is on (``wfo_page``): a short hint plus the ``current_page`` tool; empty and
-  hidden when the caller sent no page.
 - ``ProcessHistory`` — sliding-window history trimming, agent-wide.
 
 Per-tool *result* behavior (mapping a tool's JSON into rich artifacts) is owned by the plugins
@@ -42,7 +40,6 @@ from pydantic_ai.tools import RunContext, ToolDefinition
 
 from orchestrator_agent.capabilities.behavior import build_plugin_capability, owned_tool_names
 from orchestrator_agent.capabilities.loader import load_plugin_specs
-from orchestrator_agent.capabilities.page_context import PageContext
 from orchestrator_agent.capabilities.spec import PluginSpec
 from orchestrator_agent.tool_names import (
     DISCOVER_FILTER_PATHS_TOOL,
@@ -80,7 +77,6 @@ def build_capabilities(
         DeferredToolGate(resolved),
         *([WriteToolGate()] if form_fill else []),
         FilterPathGuard(),
-        PageContext(),
         ProcessHistory[Any](processor=trim_history),
     ]
 

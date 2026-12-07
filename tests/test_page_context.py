@@ -2,18 +2,23 @@
 
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
+from ag_ui.core import Context, RunAgentInput, UserMessage
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.ui import StateDeps
 
 from orchestrator_agent.adapters.ag_ui.worker import AGUIWorker
+from orchestrator_agent.capabilities.hooks import build_capabilities
 from orchestrator_agent.capabilities.page_context import CURRENT_PAGE_TOOL, PageContext, current_page_result, describe
 from orchestrator_agent.page import MAX_ENTRY_BYTES, parse_page
 from orchestrator_agent.state import PageView, SearchState, next_view
+
+from .conftest import mock_event_stream
 
 SUB = str(uuid4())
 
@@ -153,7 +158,7 @@ def test_the_page_is_per_turn_and_not_persisted_but_reaches_the_run_state():
     assert AGUIWorker._raw_state(SearchState())["page"] is None
 
 
-async def _run(state: SearchState, tool_use: bool = False):
+async def _run(state: SearchState, tool_use: bool = False):  # a run as the worker starts it for a turn with a page
     seen: dict = {"instructions": [], "tools": []}
 
     def model(messages, info: AgentInfo):
@@ -168,10 +173,63 @@ async def _run(state: SearchState, tool_use: bool = False):
     return seen, result
 
 
-async def test_without_a_page_there_is_no_hint_and_no_tool():
-    seen, _ = await _run(SearchState())
-    assert CURRENT_PAGE_TOOL not in seen["tools"]
-    assert not any("The user is" in str(i) for i in seen["instructions"])
+def test_page_context_is_not_part_of_the_agent():
+    assert not any(isinstance(c, PageContext) for c in build_capabilities())
+    assert not any(isinstance(c, PageContext) for c in build_capabilities(form_fill=True))
+
+
+def _run_input(context: list[Context]) -> RunAgentInput:
+    return RunAgentInput(
+        thread_id="t",
+        run_id=str(uuid4()),
+        state={},
+        messages=[UserMessage(id="m1", role="user", content="hello")],
+        tools=[],
+        context=context,
+        forwarded_props={},
+    )
+
+
+async def _run_capabilities(context: list[Context]) -> list | None:
+    """The capabilities the AG-UI worker adds to the run of a turn with this ``context``."""
+
+    async def no_events():
+        return
+        yield  # noqa: F401
+
+    with (
+        patch("orchestrator_agent.adapters.ag_ui.worker.PostgresStatePersistence") as persistence_cls,
+        patch("orchestrator_agent.adapters.ag_ui.worker._AGUIAdapter") as adapter_cls,
+    ):
+        persistence = AsyncMock()
+        persistence.load_thread.return_value = None
+        persistence_cls.return_value = persistence
+        adapter = MagicMock()
+        adapter.run_stream.return_value = mock_event_stream()
+        adapter.encode_stream.return_value = no_events()
+        adapter_cls.return_value = adapter
+        db_session = MagicMock()
+        db_session.get.return_value = None
+        stream = await AGUIWorker.run_request(MagicMock(), _run_input(context), db_session)
+        _ = [chunk async for chunk in stream]
+        return adapter.run_stream.call_args.kwargs["capabilities"]
+
+
+@pytest.mark.parametrize(
+    "context",
+    [
+        [],  # the caller sends no page
+        [Context(description="other", value="{}")],  # only entries of other kinds
+        [Context(description="wfo_page", value=json.dumps(page(url="/workflows?q=x")))],  # an invalid page
+    ],
+)
+async def test_a_turn_without_a_valid_page_does_not_load_page_context(context):
+    assert await _run_capabilities(context) is None
+
+
+async def test_a_turn_with_a_page_loads_page_context_for_that_run():
+    capabilities = await _run_capabilities([Context(description="wfo_page", value=json.dumps(page()))])
+    assert [type(c) for c in capabilities] == [PageContext]
 
 
 async def test_with_a_page_the_model_gets_the_hint_and_current_page_returns_exactly_the_validated_page():
@@ -193,11 +251,17 @@ async def test_the_hint_is_withdrawn_when_a_later_turn_sends_no_page_and_unchang
     assert "The user is on the workflows list" in str(seen["instructions"])
     history = result.all_messages()
     again = SearchState(page=None, page_view=state.page_view)
-    agent = Agent(
-        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart("ok")])),
-        deps_type=StateDeps[SearchState],
-        capabilities=[PageContext()],
-    )
+    later: dict = {}
+
+    def model(messages, info: AgentInfo):
+        later["tools"] = [t.name for t in info.function_tools]
+        later["prompt"] = str([p.content for m in messages for p in m.parts if p.part_kind == "user-prompt"])
+        return ModelResponse(parts=[TextPart("ok")])
+
+    # The worker loads no page context on this turn: the earlier hint is withdrawn, not left standing.
+    agent = Agent(FunctionModel(model), deps_type=StateDeps[SearchState])
     second = await agent.run("and now?", deps=StateDeps(again), message_history=history)
     assert second.output == "ok"
+    assert CURRENT_PAGE_TOOL not in later["tools"]
+    assert "capability:page_context:page" in later["prompt"] and "withdrawn" in later["prompt"]
     assert again.page_view.number == 1  # a turn without a page keeps the thread's view
