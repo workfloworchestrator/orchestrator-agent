@@ -64,10 +64,12 @@ from orchestrator_agent.adapters.ag_ui.contract import carried
 from orchestrator_agent.adapters.ag_ui.interrupts import AGUIInterrupts, supports_interrupts
 from orchestrator_agent.adapters.hitl import HumanInTheLoop
 from orchestrator_agent.artifacts import ToolArtifact
+from orchestrator_agent.capabilities.page_context import PageContext
 from orchestrator_agent.mcp_client import bind_outbound_token
 from orchestrator_agent.offload import off_loop
+from orchestrator_agent.page import parse_page
 from orchestrator_agent.persistence import PostgresStatePersistence, StoredThread, dump_messages, load_messages
-from orchestrator_agent.state import Reply, SearchState
+from orchestrator_agent.state import Reply, SearchState, next_view
 
 if TYPE_CHECKING:
     from orchestrator_agent.agent import WFOAgent
@@ -241,9 +243,13 @@ class AGUIWorker:
             # A response to a stop that is not pending (the form closed): say so, and run nothing.
             return AGUIWorker._says(run_input, NOT_OPEN)
         state.hitl = transport is not None
+        state.page = parse_page(run_input.context)
+        state.page_view = next_view(state.page_view, state.page)
         state.form_input = response
         state.form_reply = None
         deps = StateDeps(state)
+        # Page context only on a turn that carries a page: other turns and callers never load it.
+        page_capabilities = [PageContext()] if state.page is not None else None
 
         adapter = _AGUIAdapter(
             agent=agent,
@@ -260,7 +266,9 @@ class AGUIWorker:
             """Stream AG-UI events, persist, and commit on completion."""
             try:
                 with bind_outbound_token(auth_token):
-                    event_stream = adapter.encode_stream(adapter.run_stream(deps=deps, message_history=history))
+                    event_stream = adapter.encode_stream(
+                        adapter.run_stream(deps=deps, message_history=history, capabilities=page_capabilities)
+                    )
                     async for event_str in event_stream:
                         yield event_str
                 # The state the run used (pydantic-ai rebuilds it from the run input); a stop is on it.
@@ -306,6 +314,7 @@ class AGUIWorker:
         """The state as the run input carries it, with the fields of this turn that a snapshot leaves out."""
         raw = state.model_dump(mode="json")
         raw["hitl"] = state.hitl
+        raw["page"] = state.page.model_dump(by_alias=True) if state.page is not None else None
         raw["form_input"] = dataclasses.asdict(state.form_input) if state.form_input is not None else None
         raw["form_reply"] = None
         return raw

@@ -110,8 +110,9 @@ always-on plugin's instructions and tools from the start. A deferred plugin stay
 
 Not every interface gets every capability. A2A, `/v1` and AG-UI share an agent that includes the form-fill skill, so
 they get the workflow plugin, the skill and the write tool gate. The agent's `/mcp` endpoint gets a separate agent
-with the remaining plugins and guards. The A2A agent card also advertises each plugin as a skill, unless its
-frontmatter sets `advertise: false`.
+with the remaining plugins and guards. AG-UI adds [page context](page-context.md) for individual turns based on the
+view the UI reports. The A2A agent card also advertises each plugin as a skill, unless its frontmatter sets
+`advertise: false`.
 
 Don't confuse these with the `capabilities` field of the A2A agent card. That field lists protocol features such as
 streaming and is unrelated.

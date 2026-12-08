@@ -120,6 +120,52 @@ That protocol uses `REASONING_*` events for reasoning.
 The agent's `/openapi.json` includes the artifact, interrupt and resume-payload models as component schemas,
 alongside the route schemas. It is protected by the same authentication middleware as the other non-public paths.
 
+### Page context
+
+`POST /agui/` reads the first `RunAgentInput.context` entry whose `description` is `wfo_page`. Its `value` is a
+JSON string. The agent ignores subsequent `wfo_page` entries and entries with other descriptions.
+
+Example decoded `value` for a filtered workflow list:
+
+```json
+{
+  "v": 1,
+  "page": "workflows",
+  "activeTab": "ACTIVE",
+  "visible": [{"kind": "PROCESS", "ids": ["550e8400-e29b-41d4-a716-446655440000"]}],
+  "filtered": true,
+  "pageIndex": 0,
+  "pageSize": 15,
+  "totalItems": 1
+}
+```
+
+| Field | Type | Values and defaults |
+| --- | --- | --- |
+| `v` | integer, required | `1` |
+| `page` | string, required | `start`, `subscriptions`, `subscription`, `workflows`, `workflow`, `tasks`, `task`, `new_workflow`, `new_task`, `metadata`, `settings` |
+| `activeTab` | string | `ACTIVE`, `COMPLETED`, `TERMINATED`, `TRANSIENT`, `ALL` |
+| `focus` | object | `kind` and `id` (UUID). Accepted on `subscription` with kind `SUBSCRIPTION`, and on `workflow` or `task` with kind `PROCESS`. |
+| `visible` | array | Objects with `kind` and `ids` (UUIDs in display order), with one object per kind at most. Defaults to `[]`. |
+| `filtered` | boolean | `true` if a search filter is applied. Defaults to `false`. |
+| `pageIndex` | integer | 0 to 1,000,000 |
+| `pageSize` | integer | 1 to 1,000 |
+| `totalItems` | integer | 0 to 1,000,000,000 |
+| `form` | object | The open start form. `workflow` is required and matches `^[a-z0-9_]{1,100}$`. `subscriptionId` is an optional UUID. |
+
+Optional fields other than `visible` and `filtered` accept `null` and default to `null` when omitted.
+
+The `kind` field uses Core's entity types (`SUBSCRIPTION`, `PROCESS`, `PRODUCT`, `PRODUCT_BLOCK`, `RESOURCE_TYPE`,
+`WORKFLOW`, `SCHEDULE`). `visible` accepts up to 100 IDs per kind and 200 IDs in total. The `value` string accepts
+up to 12,288 characters, including JSON syntax and whitespace.
+
+The agent discards the entire entry if it fails schema validation, including for unknown fields, invalid JSON, or
+values that exceed a limit. The run continues without page context or a validation error in the response. A valid
+entry adds a page hint and the `current_page` tool to the current run.
+
+See [how to send page context from a portal](../guides/chat-popup.md#page-context) and
+[how the agent uses page context](../explanation/page-context.md).
+
 ### Chats API
 
 These routes serve AG-UI threads only. They check ownership using the authenticated subject; a thread from another

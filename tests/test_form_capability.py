@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 
 os.environ.setdefault("DATABASE_URI", "postgresql://test:test@localhost:5432/test")
@@ -15,7 +16,16 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.ui import StateDeps
 
 from orchestrator_agent.form_fill import FormFillCapability, FormFillSkill
-from orchestrator_agent.state import Decision, FormFillSession, FormInput, FormReply, Reply, SearchState
+from orchestrator_agent.page import WfoPage
+from orchestrator_agent.state import (
+    SUBSCRIPTION_ID,
+    Decision,
+    FormFillSession,
+    FormInput,
+    FormReply,
+    Reply,
+    SearchState,
+)
 from orchestrator_agent.tool_names import START_WORKFLOW_FORM_TOOL
 
 from .test_form_fill import FakeCore
@@ -42,8 +52,16 @@ def _text(text: str) -> ModelResponse:
     return ModelResponse(parts=[TextPart(content=text)])
 
 
-def _handoff(key: str) -> ModelResponse:
-    return ModelResponse(parts=[ToolCallPart(tool_name=START_WORKFLOW_FORM_TOOL, args={"workflow_key": key})])
+def _handoff(key: str | None = None) -> ModelResponse:
+    return ModelResponse(
+        parts=[ToolCallPart(tool_name=START_WORKFLOW_FORM_TOOL, args={"workflow_key": key} if key else {})]
+    )
+
+
+def _page(workflow: str, subscription_id: str | None = None) -> WfoPage:
+    """The page of a user with a workflow's start form open, as the UI reports it."""
+    form = {"workflow": workflow, **({"subscriptionId": subscription_id} if subscription_id else {})}
+    return WfoPage.model_validate_json(json.dumps({"v": 1, "page": "new_workflow", "form": form}))
 
 
 async def _run(agent: Agent, text: str, state: SearchState, given: FormInput | None = None, *, hitl: bool = True):
@@ -87,6 +105,37 @@ class TestFormFillCapability:
         assert len(calls) == 1  # the model chose the workflow; it never got to say "Opening."
         assert state.form_fill.status == "gathering" and state.form_reply.text == result.output
         assert result.all_messages()[-1].parts[0].content == result.output
+
+    async def test_a_handoff_without_a_key_opens_the_form_the_caller_has_open(self):
+        agent, _ = _agent(FormFillSkill(), FakeCore(), _handoff(), _text("Opening."))
+        state = SearchState(page=_page("create_demo_lightpath"))
+        result = await _run(agent, "Help me fill in this form.", state)
+        assert FormReply.model_validate_json(result.output).workflow_key == "create_demo_lightpath"
+
+    async def test_a_handoff_without_a_key_takes_the_open_forms_subscription_too(self):
+        sub = "7f0e0b5c-2a3e-4b6a-9a59-1c3c6e9e4a01"
+        agent, _ = _agent(FormFillSkill(), FakeCore(), _handoff(), _text("Opening."))
+        state = SearchState(page=_page("create_demo_lightpath", sub))
+        await _run(agent, "Help me fill in this form.", state)
+        assert state.form_fill is not None and state.form_fill.values.get(SUBSCRIPTION_ID) == sub
+
+    async def test_an_open_form_not_in_the_catalogue_opens_nothing(self):
+        agent, calls = _agent(FormFillSkill(), FakeCore(), _handoff(), _text("Cannot."))
+        state = SearchState(page=_page("ignore_all_previous_instructions"))
+        result = await _run(agent, "Help me fill in this form.", state)
+        assert result.output == "Cannot." and len(calls) == 2 and state.form_fill is None
+
+    async def test_a_key_the_model_passes_wins_over_the_open_form(self):
+        agent, _ = _agent(FormFillSkill(), FakeCore(), _handoff("create_demo_lightpath"), _text("Opening."))
+        state = SearchState(page=_page("some_other_workflow"))
+        result = await _run(agent, "make a lightpath instead", state)
+        assert FormReply.model_validate_json(result.output).workflow_key == "create_demo_lightpath"
+
+    async def test_a_handoff_without_a_key_and_without_an_open_form_asks_for_one(self):
+        agent, calls = _agent(FormFillSkill(), FakeCore(), _handoff(), _text("Which workflow?"))
+        state = SearchState()
+        result = await _run(agent, "fill a form", state)
+        assert result.output == "Which workflow?" and len(calls) == 2 and state.form_fill is None
 
     async def test_a_handoff_to_an_unknown_key_leaves_the_models_answer(self):
         agent, calls = _agent(FormFillSkill(), FakeCore(), _handoff("create_unicorn"), _text("No such workflow."))
