@@ -124,8 +124,7 @@ serves the page to the agent.
         render that component from the layout. It brings its own styles: there is no stylesheet to import, and your
         page's styles do not change it.
 
-    3. Optional: tell the agent which page the person is on, so they can ask about "this subscription" without
-       copying its ID. See [Send the page to the agent](#page-context).
+    3. To let users ask about the subscription on screen, [send the page to the agent](#page-context).
 
     For every prop, theming with your own colours, and `mountWfoChat` for a page that does not render with React,
     see the [package README](https://github.com/workfloworchestrator/orchestrator-agent-chat#readme).
@@ -176,32 +175,38 @@ If something does not work:
 
 <a id="page-context"></a>
 
-The WFO UI tells the agent which page the user is on, so a question like "which of these failed?" works on a list.
-In the WFO UI this is on by default; see
-[Agent page context](https://workfloworchestrator.org/orchestrator-ui-library/guides/agent-page-context/) to turn it
-off or to publish a page of your own. In your own portal, pass the page as one `wfo_page` entry in `context`:
+If your WFO UI version supports page context, leave it enabled to send the built-in pages automatically. To turn
+it off or add context to a custom WFO UI page, see the UI library's
+[page context guide](https://workfloworchestrator.org/orchestrator-ui-library/guides/agent-page-context/).
 
-```tsx
-const page = {
-  v: 1,
-  page: "subscription",
-  focus: { kind: "SUBSCRIPTION", id: subscriptionId },
-};
+For a React portal with a working `WfoChat` popup, send page context from the page that loads the data:
 
-<WfoChat
-  agentUrl="/agui/"
-  token={accessToken}
-  context={[{ description: "wfo_page", value: JSON.stringify(page) }]}
-/>
-```
+1. Read the subscription UUID from the loaded subscription record. Build the page object from that data and pass
+   it to `WfoChat` as a `wfo_page` context entry. For other screens, use the
+   [page context fields](../reference/endpoints.md#page-context) that match the loaded view.
 
-Build the value from data the page has loaded, never from the URL, and send only the keys listed in
-[Endpoints: page context](../reference/endpoints.md#page-context). The agent ignores every other `context` entry, and
-drops a `wfo_page` entry that does not match the format; the chat then works as if no page was sent. To check that
-the page arrives, ask *What am I looking at?*: the answer names the page and, on a detail page, its UUID.
+    ```tsx
+    const page = {
+      v: 1,
+      page: "subscription",
+      focus: { kind: "SUBSCRIPTION", id: subscriptionId },
+    };
 
-For what the agent does with the page, and why it accepts only typed values, see
-[Page context](../explanation/page-context.md).
+    <WfoChat
+      agentUrl="/agui/"
+      token={accessToken}
+      context={[{ description: "wfo_page", value: JSON.stringify(page) }]}
+    />
+    ```
+
+2. Update the context when the loaded record changes. Pass an empty context array while the current page has no
+   record to report.
+3. Open a subscription, ask *Which subscription am I viewing?*, and compare the reply with the record on screen.
+   In your browser's network panel, inspect the `POST /agui/` request. Check that `context` contains a `wfo_page`
+   entry whose JSON value has the UUID of that subscription in `focus.id`. Open another subscription and repeat
+   the check with the new UUID.
+
+See [how the agent uses page context](../explanation/page-context.md).
 
 ## Next steps
 

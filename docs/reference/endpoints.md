@@ -122,43 +122,49 @@ alongside the route schemas. It is protected by the same authentication middlewa
 
 ### Page context
 
-A run can carry the page the user is on as one entry in `RunAgentInput.context`, with the description `wfo_page` and a
-JSON string as its value. The agent reads the first entry with that description and ignores all other `context`
-entries. For how the agent uses it, see [Page context](../explanation/page-context.md).
+`POST /agui/` reads the first `RunAgentInput.context` entry whose `description` is `wfo_page`. Its `value` is a
+JSON string. The agent ignores subsequent `wfo_page` entries and entries with other descriptions.
+
+Example decoded `value` for a filtered workflow list:
 
 ```json
 {
   "v": 1,
   "page": "workflows",
   "activeTab": "ACTIVE",
-  "visible": [{"kind": "PROCESS", "ids": ["<uuid>", "<uuid>"]}],
+  "visible": [{"kind": "PROCESS", "ids": ["550e8400-e29b-41d4-a716-446655440000"]}],
   "filtered": true,
   "pageIndex": 0,
   "pageSize": 15,
-  "totalItems": 214
+  "totalItems": 1
 }
 ```
 
-| Key | Type | Values |
+| Field | Type | Values and defaults |
 | --- | --- | --- |
 | `v` | integer, required | `1` |
 | `page` | string, required | `start`, `subscriptions`, `subscription`, `workflows`, `workflow`, `tasks`, `task`, `new_workflow`, `new_task`, `metadata`, `settings` |
 | `activeTab` | string | `ACTIVE`, `COMPLETED`, `TERMINATED`, `TRANSIENT`, `ALL` |
-| `focus` | object | `{"kind": ..., "id": "<uuid>"}`, the entity of a detail page: `SUBSCRIPTION` on `subscription`, `PROCESS` on `workflow` and `task`; not allowed on other pages |
-| `visible` | array | `{"kind": ..., "ids": ["<uuid>", ...]}` per kind, in display order; each kind at most once |
-| `filtered` | boolean | `true` when a search filter is applied; the filter text is never sent |
+| `focus` | object | `kind` and `id` (UUID). Accepted on `subscription` with kind `SUBSCRIPTION`, and on `workflow` or `task` with kind `PROCESS`. |
+| `visible` | array | Objects with `kind` and `ids` (UUIDs in display order), with one object per kind at most. Defaults to `[]`. |
+| `filtered` | boolean | `true` if a search filter is applied. Defaults to `false`. |
 | `pageIndex` | integer | 0 to 1,000,000 |
 | `pageSize` | integer | 1 to 1,000 |
 | `totalItems` | integer | 0 to 1,000,000,000 |
-| `form` | object | `{"workflow": "<key>", "subscriptionId": "<uuid>"}`, the open start form; `workflow` matches `^[a-z0-9_]{1,100}$`, `subscriptionId` is optional |
+| `form` | object | The open start form. `workflow` is required and matches `^[a-z0-9_]{1,100}$`. `subscriptionId` is an optional UUID. |
 
-`kind` is one of Core's entity types: `SUBSCRIPTION`, `PROCESS`, `PRODUCT`, `PRODUCT_BLOCK`, `RESOURCE_TYPE`,
-`WORKFLOW`, `SCHEDULE`. `visible` holds at most 100 IDs per kind and 200 in total, and the value is at most 12 KB.
+Optional fields other than `visible` and `filtered` accept `null` and default to `null` when omitted.
 
-Validation is strict: JSON types are not coerced, and an unknown key, a value of the wrong type or format, or a limit
-exceeded drops the whole entry. The run then continues without page context; no error is returned. A valid entry adds
-the `current_page` tool and a page hint to that run only; see
-[Loaded only on a turn with a page](../explanation/page-context.md#loaded-only-on-a-turn-with-a-page).
+The `kind` field uses Core's entity types (`SUBSCRIPTION`, `PROCESS`, `PRODUCT`, `PRODUCT_BLOCK`, `RESOURCE_TYPE`,
+`WORKFLOW`, `SCHEDULE`). `visible` accepts up to 100 IDs per kind and 200 IDs in total. The `value` string accepts
+up to 12,288 characters, including JSON syntax and whitespace.
+
+The agent discards the entire entry if it fails schema validation, including for unknown fields, invalid JSON, or
+values that exceed a limit. The run continues without page context or a validation error in the response. A valid
+entry adds a page hint and the `current_page` tool to the current run.
+
+See [how to send page context from a portal](../guides/chat-popup.md#page-context) and
+[how the agent uses page context](../explanation/page-context.md).
 
 ### Chats API
 
