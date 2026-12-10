@@ -91,6 +91,24 @@ class ScriptedExecutor(AgentExecutor):
         await event_queue.enqueue_event(status(context, a2a_pb2.TASK_STATE_CANCELED))
 
 
+class EchoExecutor(AgentExecutor):
+    """Completes every task with the text it was sent, as the agent's reply.
+
+    The lifespan tests' executor; the gate app has one of its own, which is thrown away with it.
+    """
+
+    async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
+        reply = a2a_pb2.Message(
+            message_id=str(uuid4()), role=a2a_pb2.ROLE_AGENT, parts=[a2a_pb2.Part(text=context.get_user_input())]
+        )
+        event = status(context, a2a_pb2.TASK_STATE_COMPLETED)
+        event.status.message.CopyFrom(reply)
+        await event_queue.enqueue_event(event)
+
+    async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
+        await event_queue.enqueue_event(status(context, a2a_pb2.TASK_STATE_CANCELED))
+
+
 class FakeTaskStoreService(task_store_pb2_grpc.TaskStoreServiceServicer):
     """A TaskStoreService keeping ``(task, version)`` per id, with scripted failures.
 

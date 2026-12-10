@@ -1,0 +1,44 @@
+# kagent 1.0 Harness — Gate results
+
+**Date run:**
+**Cluster / kagent version:**
+**Gate image digest:** `@sha256:`
+**Run by:**
+
+The gate app is `orchestrator_agent.substrate.gate:app` (see Task 8 of the plan). Each message appends to
+`/data/gate/log.txt` and the task completes with that file's line count. Fill in every answer; if one contradicts the
+design (no `/data`, no person-token carrier, the gateway rejects the runtime), stop and revise the design before Task 9.
+
+## Questions
+
+1. Did the Session start and answer a message (gateway accepted the runtime; task COMPLETED visible in kagent)?
+
+   **Answer:**
+
+2. Is `/data` mounted (the log file exists) and does a checkpoint restore bring back the log as of the checkpoint, and
+   a fork the parent's log up to the checkpoint?
+
+   **Answer:**
+
+3. Which header names reach the runtime, does `authorization` hold a bearer, what is `x-user-id`? (The person-token
+   carrier question.)
+
+   **Answer:**
+
+4. Which of Core, the LLM endpoint and Postgres can the Actor reach? How does a BYO Actor get an LLM key (ModelConfig
+   placeholder injection or other)?
+
+   **Answer:**
+
+5. Delete the pod mid-turn: is the turn refused/aborted with the resend message; does a second SIGTERM end the process
+   under uvicorn?
+
+   **Answer:**
+
+6. Does a concurrent second send get the busy refusal?
+
+   **Answer:**
+
+## Decision
+
+**Continue with Task 9 / revise the design:**
