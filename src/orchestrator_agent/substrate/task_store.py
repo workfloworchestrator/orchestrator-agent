@@ -25,12 +25,16 @@ the ``*_KEY`` request-state entries below:
 - ``UNAVAILABLE`` and ``DEADLINE_EXCEEDED`` are retried, 4 attempts with a 0.1 s doubling back-off, nothing else is;
   a failed save cancels the request's producer and fails every later save of that request (rule 5); so does a failed
   read while a turn waits for its first save, which would otherwise keep that turn, and the session, waiting;
-- the ``x-kagent-dispatch-id`` request header is forwarded as ``dispatch_id`` (rule 6).
+- the ``x-kagent-dispatch-id`` request header is forwarded as ``dispatch_id`` (rule 6);
+- on SIGTERM, :meth:`KAgentTaskStore.drain` refuses new sends, lets running work finish for a bounded time, aborts what
+  is left, then reports idle (rule 7). The store's :class:`~orchestrator_agent.substrate.idle.IdleMonitor` counts the
+  admitted work the drain waits for, and reports a runtime that woke without work when idle reporting is enabled.
 """
 
 from __future__ import annotations
 
 import asyncio
+import random
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, TypeVar, cast
@@ -45,6 +49,7 @@ from google.protobuf.message import Message
 
 from orchestrator_agent.settle_hook import BEFORE_SETTLE_KEY, BeforeSettle
 from orchestrator_agent.substrate.controller import ControllerClient
+from orchestrator_agent.substrate.idle import IdleActivity, IdleMonitor
 from orchestrator_agent.substrate.stubs import task_store_pb2
 
 __all__ = [
@@ -54,6 +59,7 @@ __all__ = [
     "DISPATCH_HEADER",
     "FAILED_SAVE_KEY",
     "IDENTITY_PATH",
+    "IDLE_ACTIVITY_KEY",
     "NATIVE_SETTLED_KEY",
     "PERSISTED_KEY",
     "PRODUCER_KEY",
@@ -73,6 +79,8 @@ NATIVE_SETTLED_KEY = "kagent.task_store.native_settled"
 PRODUCER_KEY = "kagent.task_store.producer"
 # The exception of a failed save; every later save of the request fails without calling the controller.
 FAILED_SAVE_KEY = "kagent.task_store.failed_save"
+# The request's IdleActivity; a settled boundary save reports the settlement to it.
+IDLE_ACTIVITY_KEY = "kagent.task_store.idle_activity"
 
 # Mirror RuntimeIdentityPath and DispatchHeader in kagent's go/api/a2a/runtime.go.
 IDENTITY_PATH = Path("/run/kagent/identity/name")
@@ -99,7 +107,7 @@ _ATTEMPTS = 4
 _BACKOFF_SECONDS = 0.1
 
 _Response = TypeVar("_Response", bound=Message)
-_Sleep = Callable[[float], Awaitable[None]]
+_Sleep = Callable[[float], Awaitable[object]]
 _SaveRequest = task_store_pb2.TaskStoreServiceCreateTaskRequest | task_store_pb2.TaskStoreServiceUpdateTaskRequest
 _SaveResponse = task_store_pb2.TaskStoreServiceCreateTaskResponse | task_store_pb2.TaskStoreServiceUpdateTaskResponse
 
@@ -138,6 +146,31 @@ class KAgentTaskStore(TaskStore):
         self._executions: dict[str, asyncio.Event] = {}
         # The agent run of each turn still going, which a drain abort cancels.
         self._running_turns: set[asyncio.Task[None]] = set()
+        # Counts admitted work for the drain; it reports a woken runtime as idle only once enabled.
+        self.idle = IdleMonitor(None, self._session_id, self.report_idle)
+
+    def enable_idle_reporting(
+        self, timeout: float, *, sleep: _Sleep = asyncio.sleep, jitter: Callable[[], float] = random.random
+    ) -> IdleMonitor:
+        """Report a woken runtime that got no work for ``timeout`` seconds as idle; call before serving."""
+        self.idle = IdleMonitor(timeout, self._session_id, self.report_idle, sleep=sleep, jitter=jitter)
+        return self.idle
+
+    async def drain(self, timeout: float) -> bool:
+        """Finish in-flight work after SIGTERM, then ask to be suspended (rule 7).
+
+        New sends are refused from now on. A turn still running after ``timeout`` seconds is aborted, and fails
+        telling the user to send the message again. Returns whether the control plane accepted the idle report, and
+        so will suspend this runtime, which ends it; when it did not, nothing will, and the process may exit.
+        """
+        self.draining = True
+        try:
+            await asyncio.wait_for(self.idle.wait_inactive(), timeout)
+        except TimeoutError:
+            self.aborted = True
+            self.cancel_running_turns()
+            await self.idle.wait_inactive()
+        return await self.idle.report_now()
 
     def cancel_running_turns(self) -> None:
         """Cancel the agent run of each turn still going; the drain does this once its deadline passed."""
@@ -189,6 +222,9 @@ class KAgentTaskStore(TaskStore):
             persisted.set()
         if context.state.get(NATIVE_SETTLED_KEY) and state in BOUNDARY_STATES:
             await self._settle(task.id, session_id, result.version, context)
+            activity: IdleActivity | None = context.state.get(IDLE_ACTIVITY_KEY)
+            if activity is not None:
+                activity.settled()
 
     async def _save_request(
         self, task: a2a_pb2.Task, context: ServerCallContext

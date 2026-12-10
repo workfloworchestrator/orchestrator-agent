@@ -21,6 +21,8 @@ Ported from kagent's ``kagent.core.a2a._task_store._SettledExecutor``. Around th
   unwound (rule 4). An event after the boundary is an error;
 - runs one turn at a time per runtime, under the store's execution lock, which the request handler reads to refuse a
   send while a turn is going;
+- holds an idle activity for the whole execution, so a non-blocking send that returns early does not count the
+  runtime idle while its turn goes on, and the turn's settlement reaches the idle monitor;
 - runs each turn's agent run as its own task, so a drain that ran out of time can cancel it; a run the drain aborted
   ends as FAILED with :data:`RUNTIME_DRAIN_ABORTED_MESSAGE` instead of its own boundary (rule 7).
 """
@@ -40,6 +42,7 @@ from google.protobuf.message import Message
 
 from orchestrator_agent.substrate.task_store import (
     BOUNDARY_STATES,
+    IDLE_ACTIVITY_KEY,
     NATIVE_SETTLED_KEY,
     PERSISTED_KEY,
     PRODUCER_KEY,
@@ -114,10 +117,15 @@ class SettledExecutor(AgentExecutor):
         self.store = store
 
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
-        # The SDK queues each task's requests; the lock also serialises different tasks sharing this runtime's
-        # native state, including new sends arriving together.
-        async with self.store._execution_lock:
-            await self._execute(context, event_queue)
+        end_activity = self.store.idle.begin()
+        context.call_context.state[IDLE_ACTIVITY_KEY] = end_activity
+        try:
+            # The SDK queues each task's requests; the lock also serialises different tasks sharing this runtime's
+            # native state, including new sends arriving together.
+            async with self.store._execution_lock:
+                await self._execute(context, event_queue)
+        finally:
+            end_activity()
 
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
         # Cancellation takes over the SDK's cached writer. Its preflight read can precede a save of the execution still
