@@ -1,0 +1,190 @@
+# How to run the agent as a kagent Harness
+
+This guide shows you how to run the Orchestrator Agent as a runtime of [kagent](https://kagent.dev/docs/kagent) 1.0, so
+that every conversation is a kagent **Session**: it can be suspended, snapshotted, checkpointed and forked. This is the
+agent's **substrate mode**. To let a kagent agent call the agent as a remote tool instead, see
+[How to connect another agent over A2A](a2a-planner.md).
+
+!!! warning "Not yet verified on a cluster"
+    The code, the manifests and this guide are written against kagent's published protos, its Harness and Agent CRDs
+    and the source of its own runtime. kagent is alpha, and **nothing here has run on a kagent 1.0 cluster yet**. The
+    cluster check (the *gate*) and the acceptance run are still to be done by the owner of the cluster, with
+    [the cluster runbook](kagent-harness-cluster-run.md). The work is not done until the acceptance run has passed.
+    Four facts that the cluster has to settle are listed under [What is not known yet](#what-is-not-known-yet).
+
+## What it is
+
+Kagent runs each Session as one *Actor* on a *WorkerPool*, with a durable `/data` volume that is snapshotted with the
+Actor. An `Agent` pairs a template with a **`Harness`** (`api.kagent.dev/v1alpha3`), and a Harness selects one runtime:
+`kagent`, `codex`, `claude` or `byo`. In substrate mode this agent is a `byo` runtime: the same container image as the
+standalone service, started with `AGENT_MODE=substrate`.
+
+In this mode the agent:
+
+- serves kagent's private A2A gRPC contract (port 80) and `/readyz` (port 8081), plus `GET /health` on 8080 that
+  answers without a database. Kagent's control plane, not the agent, holds the A2A tasks.
+- keeps each conversation's memory in files under `SUBSTRATE_DATA_DIR` (`/data` by default), so a checkpoint restore
+  or a fork brings back exactly the memory of that moment.
+- reuses the rest of the agent unchanged: the planner, the skills, the tools and the workflow form fill.
+- keeps configuring itself from its own [settings](../reference/configuration.md). The prompt, model and tools are
+  not driven by the Agent's template.
+
+With `AGENT_MODE` unset (or `standalone`) nothing changes: no substrate code is imported or started.
+
+## Steps
+
+1. **Get the image.** The `substrate` variant of the image is built with the `--extra substrate` dependencies
+   (`grpcio`) and published next to the default one by the CI deploy job, with the tag suffix `-substrate`. The default
+   image does not contain them and fails at startup in this mode. The tags are the default image's with the suffix
+   appended: `latest-substrate`, `sha-<7 hex>-substrate`, and on a release `<version>-substrate` and
+   `<major>.<minor>-substrate`. To build it yourself:
+
+    ```shell
+    docker build --build-arg UV_EXTRA_ARGS="--extra substrate" -t <registry>/orchestrator-agent:substrate .
+    ```
+
+2. **Take the Harness manifest with the image's digest.** A Harness pins its image by digest
+   (`@sha256:<64 hex>`). The summary of the CI deploy job of the `substrate` variant prints the pushed digest and
+   [`deploy/kagent/harness.yaml`](https://github.com/workfloworchestrator/orchestrator-agent/blob/main/deploy/kagent/harness.yaml)
+   with it filled in. The file in the repository keeps the placeholder `REGISTRY/IMAGE@sha256:REPLACE_WITH_DIGEST`,
+   because a digest committed to it would describe an older build.
+3. **Fill in the rest of the Harness.** Replace `WFO_CORE_MCP_URL`, `AGENT_MODEL`, the worker pool and the snapshot
+   location. Leave `workload.command` as it is: it is the image's own command. The variable names in `env` are
+   literal values only; do not put a key, token, secret or password there.
+4. **Apply the Harness, then the Agent.** The example
+   [`deploy/kagent/agent.example.yaml`](https://github.com/workfloworchestrator/orchestrator-agent/blob/main/deploy/kagent/agent.example.yaml)
+   selects it with `spec.harnessRef.name`, which cannot be changed afterwards.
+
+    ```shell
+    kubectl apply -f harness.yaml
+    kubectl apply -f agent.example.yaml
+    ```
+
+5. **Allow the Actor to reach what it needs, and give it its credentials.** This is the part kagent decides, and it is
+   not confirmed yet: see [What is not known yet](#what-is-not-known-yet).
+
+## The manifests
+
+The Harness is of the `byo` variant. Its shape, taken from kagent's Harness CRD:
+
+| Field | Value |
+| --- | --- |
+| `spec.byo` | `{}`; selects the BYO runtime |
+| `spec.workload.image` | The `substrate` image, pinned by digest |
+| `spec.workload.command` | The Dockerfile's command: `uvicorn orchestrator_agent.app:app --host 0.0.0.0 --port 8080` |
+| `spec.env` | Literal `name`/`value` pairs. `AGENT_MODE=substrate`, then the agent's non-secret settings |
+| `spec.substrate.workerPoolRef.name` | The WorkerPool Actors run on |
+| `spec.substrate.snapshotPolicy.location` | Where snapshots are stored |
+
+Every setting of the agent is a plain environment variable, so everything in
+[Configuration](../reference/configuration.md) that is not a secret can go into `env`. Leave `DATABASE_URI` **unset**:
+PostgreSQL is not used in substrate mode, and an empty value is rejected on import by orchestrator-core's settings.
+`KAGENT_BOOTSTRAP_JSON`, `KAGENT_IDLE_TIMEOUT` and `KAGENT_DRAIN_TIMEOUT` are set by kagent for each Actor; do not set
+them by hand.
+
+The example Agent has `harnessRef.name: orchestrator-agent` and a minimal `template.inline` with a description only; a
+`modelConfig` is optional for BYO harnesses.
+
+## What is not available in this mode
+
+Only the private A2A gRPC surface and the health routes exist. These are **not** exposed:
+
+- the AG-UI route and the chats API (so the chat popup does not work against it);
+- the OpenAI chat completions endpoint (LibreChat);
+- the MCP server;
+- the public A2A HTTP endpoint and its agent card routes. The Agent Card kagent's bootstrap carries is served over
+  gRPC.
+
+There is no inbound authentication (`AuthMiddleware` is not added): access is kagent's mTLS boundary, as the gateway
+dials the Actor. Conversations kept here are not visible to the chats API, which reads PostgreSQL.
+
+## State on `/data`, checkpoints and forks
+
+Each conversation is one file, `<SUBSTRATE_DATA_DIR>/orchestrator-agent/conversations/<sha-256 of the conversation key>.json`.
+The key is whatever the standalone A2A adapter would use (the caller's lineage headers, else the A2A context id).
+Kagent's bootstrap bundle is cached under `<SUBSTRATE_DATA_DIR>/kagent/bootstrap/`.
+
+- A turn's memory is written before its final event is published and before kagent is told the task has settled, so a
+  checkpoint taken at any task boundary contains that turn's memory. A file is replaced atomically, so a snapshot never
+  holds half a turn.
+- A **checkpoint restore** returns `/data` to the checkpoint, so the agent remembers the turns up to it and none after.
+  A **fork** starts with the parent's `/data` as of the checkpoint and diverges from there.
+- The agent starts only when `SUBSTRATE_DATA_DIR` exists and is writable. There is no fallback to an ephemeral
+  directory: that would work until the first restore and then lose the memory.
+- A state file that cannot be read is moved aside as `<name>.corrupt-<n>` (never overwritten or deleted), the
+  conversation starts empty and an error names the conversation's hash. Conversation content is never logged.
+
+Whether `/data` is mounted and snapshotted for a BYO workload is **not confirmed** yet.
+
+## Who Core sees
+
+Core sees the person who asked, as in standalone mode, and in substrate mode **never the service**. The agent takes
+the person's bearer token from the request (see [below](#what-is-not-known-yet) for where) and forwards it to Core's
+MCP server and to the form-option and export fetches. With no token, or a blank or malformed one, the task fails with
+
+```text
+No person's token reached the agent; Core is not called as the service.
+```
+
+and nothing is sent to Core. Standalone mode falls back to the service account's token in that case; substrate mode
+does not. The one call made without a person is the check of Core's tool list at startup.
+
+## Known limitations
+
+- **No tracing and no watchdog.** The Langfuse and OpenTelemetry tracing and the event-loop watchdog are set up by the
+  standalone lifespan; substrate mode does not set them up, whatever `LANGFUSE_ENABLED`, `OTEL_ENABLED` and
+  `EVENT_LOOP_STALL_SECONDS` say.
+- **The form-fill HTTP client is not closed at shutdown.**
+- **One active turn per Session.** A send while a turn is running is refused with `session already has active work`.
+  Nothing is stored for the refused send, so the gateway may retry it. This replaces the standalone rules that a newer
+  request supersedes an older one.
+- **A client that disconnects does not cancel the run**, as in kagent's own runtime.
+- **Shutdown drains.** After SIGTERM the agent refuses new sends (`KAGENT_RUNTIME_DRAINING`), lets the running turn
+  finish, and after `KAGENT_DRAIN_TIMEOUT` (kagent's default is 1200 s) aborts it with a failed task that says
+  *The agent's worker shut down before this turn finished. Send the message again.* It then asks kagent to suspend the
+  Session. A second SIGTERM stops it at once. That a second SIGTERM ends the process under uvicorn is checked at the
+  cluster gate.
+- **The agent's own task deadline** (`A2A_TASK_DEADLINE_SECONDS`, 540 s) still applies, and ends a turn before the
+  default drain timeout.
+- **The contract is alpha.** The vendored kagent protos record the kagent commit they came from; a newer kagent can
+  change the wire contract.
+
+## What is not known yet
+
+These four things decide whether the mode works on a real cluster. The code and manifests do not guess them; each is
+stated as unconfirmed in the manifests too.
+
+1. **How a BYO Actor gets its credentials.** A Harness `env` takes literal values only, so no API key can be set
+   there. Kagent injects credentials from the `ModelConfig` and `RemoteMCPServer` secrets at egress: the workload sees
+   the placeholder `kagent-credential-injected`. Whether a BYO Actor gets this for its LLM endpoint, and which
+   `ModelConfig` the Agent must reference, is unconfirmed. Until it is, the manifests ship without a key.
+2. **Which carrier delivers the person's token.** The agent reads the `Authorization: Bearer` header of the request
+   the gateway makes, then the message metadata `auth_token` or `authToken`. Kagent's `token_propagation` setting
+   appears to concern kagent's own service-account token and an `X-User-Id`, not the person's OIDC token. If no carrier
+   delivers the token, every Core call fails as described above, and the options (the metadata path, or Core accepting
+   a kagent identity with `x-user-id`) are a decision for the owner, not something the agent does by itself.
+3. **Egress.** The Actor is sandboxed and needs to reach Core's MCP server and API and the LLM endpoint, and nothing
+   else: PostgreSQL is not used. Whether the Actor can reach them, and the kagent policy that allows it, is
+   unconfirmed. The startup check of Core's tool list runs without a token when outbound OAuth2 is off, as the example
+   sets it; if Core refuses that, the agent fails to start.
+4. **`/data`.** Whether it is mounted for a BYO workload, its size and how it is snapshotted.
+
+## Status of the cluster work
+
+- The **cluster gate** (a first check with a throwaway app that answers the four questions above) has **not been run**.
+  The gate app is still in the repository as `src/orchestrator_agent/substrate/gate.py`, and the results document
+  `docs/superpowers/specs/2026-12-10-kagent-harness-gate-results.md` is still the empty template.
+- The **acceptance run** has **not been run**.
+
+Both are in [the cluster runbook](kagent-harness-cluster-run.md). For the owner, after the runs:
+
+1. Record the gate results in the results document, and revise the design if an answer contradicts it.
+2. Fill the unresolved facts into `deploy/kagent/harness.yaml` and this guide.
+3. Run the acceptance run; the work counts as done only when it has passed.
+4. Delete `src/orchestrator_agent/substrate/gate.py` once the gate results are recorded.
+
+## Reference
+
+- [Configuration: Substrate mode](../reference/configuration.md#substrate-mode)
+- [Cluster runbook: the gate and the acceptance run](kagent-harness-cluster-run.md)
+- [How to connect another agent over A2A](a2a-planner.md), for the remote-tool setup
