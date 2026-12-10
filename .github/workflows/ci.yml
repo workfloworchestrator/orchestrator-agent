@@ -54,6 +54,8 @@ jobs:
             extra_args: ""
           - variant: langfuse
             extra_args: "--extra langfuse"
+          - variant: substrate
+            extra_args: "--extra substrate"
 
     steps:
       - uses: actions/checkout@v6
@@ -88,6 +90,9 @@ jobs:
           - variant: langfuse
             extra_args: "--extra langfuse"
             suffix: "-langfuse"
+          - variant: substrate
+            extra_args: "--extra substrate"
+            suffix: "-substrate"
     env:
       REGISTRY: ghcr.io
       IMAGE_NAME: ${{ github.repository }}
