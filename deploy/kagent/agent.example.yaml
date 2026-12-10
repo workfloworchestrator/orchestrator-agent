@@ -1,0 +1,23 @@
+# An Agent that runs on the `orchestrator-agent` Harness (deploy/kagent/harness.yaml).
+#
+# Field names come from kagent's Agent CRD (helm/kagent-crds/templates/api.kagent.dev_agents.yaml), read at commit
+# 573be1043ee0db91bebc4924dc61111bdacea507. Apply the Harness first; `harnessRef` is immutable once set.
+#
+# The agent configures its prompt, model, tools and skills from its own settings, so the template stays minimal:
+# the CRD makes `modelConfig` optional for BYO harnesses. NOT KNOWN YET: whether a BYO Actor needs an Agent
+# `modelConfig` to receive credential injection for its LLM key (see the header of harness.yaml, item 1). If the
+# cluster run shows it does, add it under `inline`:
+#
+#   modelConfig:
+#     name: REPLACE_WITH_MODELCONFIG
+apiVersion: api.kagent.dev/v1alpha3
+kind: Agent
+metadata:
+  name: wfo-search-substrate
+  namespace: kagent
+spec:
+  harnessRef:
+    name: orchestrator-agent
+  template:
+    inline:
+      description: Searches Workflow Orchestrator data in plain language and starts workflows with approval.
