@@ -1,0 +1,245 @@
+# Copyright 2019-2025 SURF, GÉANT.
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""An a2a-sdk ``TaskStore`` that persists A2A tasks through the controller's session-scoped TaskStoreService.
+
+Ported from kagent's ``kagent.adk._task_store.KAgentTaskStore``. The store keeps the TaskStore rules of the substrate
+contract that a store can keep on its own; refusing sends and holding back the boundary event belong to the executor
+and request handler wrapped around it, which share this store's ``draining``/``aborted`` flags, its execution lock and
+the ``*_KEY`` request-state entries below:
+
+- every save is an optimistic ``CreateTask``/``UpdateTask(expected_version)``, with the versions kept per request on
+  ``ServerCallContext.state`` (rule 3);
+- a boundary state (completed, canceled, failed, rejected, input-required, auth-required) saved after the native run
+  stopped is settled once that run has unwound, after the run's ``BEFORE_SETTLE_KEY`` hook (rule 4);
+- ``UNAVAILABLE`` and ``DEADLINE_EXCEEDED`` are retried, 4 attempts with a 0.1 s doubling back-off, nothing else is;
+  a failed save cancels the request's producer and fails every later save of that request (rule 5);
+- the ``x-kagent-dispatch-id`` request header is forwarded as ``dispatch_id`` (rule 6).
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any, TypeVar, cast
+from uuid import UUID
+
+import grpc
+from a2a.server.context import ServerCallContext
+from a2a.server.tasks import TaskStore
+from a2a.types import a2a_pb2
+from a2a.utils.errors import InternalError, InvalidParamsError
+from google.protobuf.message import Message
+
+from orchestrator_agent.settle_hook import BEFORE_SETTLE_KEY, BeforeSettle
+from orchestrator_agent.substrate.controller import ControllerClient
+from orchestrator_agent.substrate.stubs import task_store_pb2
+
+__all__ = [
+    "AUTHORIZATION_METADATA",
+    "BEFORE_SETTLE_KEY",
+    "BOUNDARY_STATES",
+    "DISPATCH_HEADER",
+    "FAILED_SAVE_KEY",
+    "IDENTITY_PATH",
+    "NATIVE_SETTLED_KEY",
+    "PERSISTED_KEY",
+    "PRODUCER_KEY",
+    "RUNTIME_DRAINING_REASON",
+    "VERSIONS_KEY",
+    "KAgentTaskStore",
+]
+
+# Request-state entries the store shares with the executor and request handler wrapped around it.
+# The task versions this request has read or written, by task id.
+VERSIONS_KEY = "kagent.task_store.versions"
+# An asyncio.Event the store sets once a SUBMITTED/WORKING save landed; native work waits for it (rule 2).
+PERSISTED_KEY = "kagent.task_store.persisted"
+# True once the native run stopped: only then is a boundary save settled.
+NATIVE_SETTLED_KEY = "kagent.task_store.native_settled"
+# The asyncio.Task driving the native run; a failed save cancels it.
+PRODUCER_KEY = "kagent.task_store.producer"
+# The exception of a failed save; every later save of the request fails without calling the controller.
+FAILED_SAVE_KEY = "kagent.task_store.failed_save"
+
+# Mirror RuntimeIdentityPath and DispatchHeader in kagent's go/api/a2a/runtime.go.
+IDENTITY_PATH = Path("/run/kagent/identity/name")
+DISPATCH_HEADER = "x-kagent-dispatch-id"
+# Mirror RuntimeDrainingReason in go/api/a2a/runtime.go. The reason code travels as the error message.
+RUNTIME_DRAINING_REASON = "KAGENT_RUNTIME_DRAINING"
+# kagent's substrate replaces the placeholder with the calling actor's token; credentials never reach the runtime.
+AUTHORIZATION_METADATA = (("authorization", "Bearer placeholder"),)
+
+BOUNDARY_STATES: frozenset[a2a_pb2.TaskState] = frozenset(
+    {
+        a2a_pb2.TASK_STATE_COMPLETED,
+        a2a_pb2.TASK_STATE_CANCELED,
+        a2a_pb2.TASK_STATE_FAILED,
+        a2a_pb2.TASK_STATE_REJECTED,
+        a2a_pb2.TASK_STATE_INPUT_REQUIRED,
+        a2a_pb2.TASK_STATE_AUTH_REQUIRED,
+    }
+)
+_ACTIVE_STATES = frozenset({a2a_pb2.TASK_STATE_SUBMITTED, a2a_pb2.TASK_STATE_WORKING})
+
+_RETRYABLE_CODES = frozenset({grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED})
+_ATTEMPTS = 4
+_BACKOFF_SECONDS = 0.1
+
+_Response = TypeVar("_Response", bound=Message)
+_Sleep = Callable[[float], Awaitable[None]]
+
+
+class KAgentTaskStore(TaskStore):
+    """Persist SDK tasks over gRPC with request-local optimistic versions.
+
+    ``sleep`` is the retry back-off's sleep, replaceable so tests need not wait.
+    """
+
+    def __init__(
+        self, client: ControllerClient, identity_path: Path = IDENTITY_PATH, *, sleep: _Sleep = asyncio.sleep
+    ) -> None:
+        self.client = client
+        self.identity_path = identity_path
+        self._sleep = sleep
+        # Set by the drain: ``draining`` refuses new sends, ``aborted`` fails native runs still going.
+        self.draining = False
+        self.aborted = False
+        # Held by the executor around each native run; a send while it is held is refused.
+        self._execution_lock = asyncio.Lock()
+        # Set when the native run of a task has unwound; a boundary save waits for it before settling.
+        self._executions: dict[str, asyncio.Event] = {}
+
+    async def has_session(self) -> bool:
+        """Report whether this runtime serves a session, rather than a local run or a template being prepared."""
+        try:
+            await self._session_id()
+        except (InternalError, OSError, ValueError):
+            return False
+        return True
+
+    async def report_idle(self, session_id: str) -> None:
+        """Ask the control plane to suspend this session; the caller owns retries, since a busy session needs many."""
+        await self.client.task_store.ReportIdle(
+            task_store_pb2.TaskStoreServiceReportIdleRequest(session_id=session_id),
+            timeout=self.client.timeout,
+            metadata=AUTHORIZATION_METADATA,
+        )
+
+    async def save(self, task: a2a_pb2.Task, context: ServerCallContext) -> None:
+        if failure := context.state.get(FAILED_SAVE_KEY):
+            # Once a save is uncertain, the SDK must not replace that mutation
+            # with a synthetic FAILED update at the same expected version.
+            raise InternalError("task persistence failed") from failure
+        versions = self._versions(context)
+        if task.id not in versions:
+            await self.get(task.id, context)
+        version = versions[task.id]
+        session_id = await self._session_id()
+        dispatch_id = context.state.get("headers", {}).get(DISPATCH_HEADER)
+        # Building the request copies the task: the SDK mutates its cached protobuf task in place.
+        request: Message
+        if version == 0:
+            request = task_store_pb2.TaskStoreServiceCreateTaskRequest(
+                session_id=session_id, task=task, dispatch_id=dispatch_id
+            )
+            method = self.client.task_store.CreateTask
+        else:
+            request = task_store_pb2.TaskStoreServiceUpdateTaskRequest(
+                session_id=session_id, task=task, expected_version=version, dispatch_id=dispatch_id
+            )
+            method = self.client.task_store.UpdateTask
+        # The state this save persists, read before awaiting for the same reason.
+        state = task.status.state
+        try:
+            result: (
+                task_store_pb2.TaskStoreServiceCreateTaskResponse | task_store_pb2.TaskStoreServiceUpdateTaskResponse
+            ) = await self._call(method, request)
+        except (Exception, asyncio.CancelledError) as failure:
+            # A cancelled save is as uncertain as a failed one: it may have committed.
+            context.state[FAILED_SAVE_KEY] = failure
+            # The SDK closes its event queue on a store error but awaits the producer. Stop the native
+            # run too: it must not keep issuing tool work after persistence became unavailable or conflicted.
+            producer: asyncio.Task[Any] | None = context.state.get(PRODUCER_KEY)
+            if producer is not None and producer is not asyncio.current_task():
+                producer.cancel()
+            raise
+        # Re-read the map: a cancellation drops this request's versions while a save is in flight.
+        self._versions(context)[task.id] = result.version
+        if state in _ACTIVE_STATES and (persisted := context.state.get(PERSISTED_KEY)):
+            persisted.set()
+        if context.state.get(NATIVE_SETTLED_KEY) and state in BOUNDARY_STATES:
+            await self._settle(task.id, session_id, result.version, context)
+
+    async def get(self, task_id: str, context: ServerCallContext) -> a2a_pb2.Task | None:
+        request = task_store_pb2.TaskStoreServiceGetTaskRequest(session_id=await self._session_id(), task_id=task_id)
+        try:
+            response: task_store_pb2.TaskStoreServiceGetTaskResponse = await self._call(
+                self.client.task_store.GetTask, request
+            )
+        except grpc.aio.AioRpcError as error:
+            if error.code() != grpc.StatusCode.NOT_FOUND:
+                raise
+            self._versions(context).setdefault(task_id, 0)
+            return None
+        self._versions(context).setdefault(task_id, response.stored.version)
+        return response.stored.task
+
+    async def list(self, params: a2a_pb2.ListTasksRequest, context: ServerCallContext) -> a2a_pb2.ListTasksResponse:
+        request = task_store_pb2.TaskStoreServiceListTasksRequest(session_id=await self._session_id(), request=params)
+        response: task_store_pb2.TaskStoreServiceListTasksResponse = await self._call(
+            self.client.task_store.ListTasks, request
+        )
+        return response.result
+
+    async def delete(self, task_id: str, context: ServerCallContext) -> None:
+        raise InvalidParamsError("task retention is managed by the session API")
+
+    async def _settle(self, task_id: str, session_id: str, version: int, context: ServerCallContext) -> None:
+        """Publish a saved boundary state once the native run has unwound and the run's hook has run."""
+        # Cancellation may save its boundary while the original execution is
+        # still unwinding. Keep it unpublished until native cleanup ends.
+        if finished := self._executions.get(task_id):
+            await finished.wait()
+        before_settle: BeforeSettle | None = context.state.get(BEFORE_SETTLE_KEY)
+        if before_settle is not None:
+            await before_settle()
+        await self._call(
+            self.client.task_store.SettleTask,
+            task_store_pb2.TaskStoreServiceSettleTaskRequest(session_id=session_id, task_id=task_id, version=version),
+        )
+
+    async def _session_id(self) -> str:
+        """The session uuid from this runtime's identity, ``session-<uuid>``."""
+        name = (await asyncio.to_thread(self.identity_path.read_text)).strip()
+        if not name.startswith("session-"):
+            raise InternalError("unexpected runtime actor name")
+        try:
+            return str(UUID(name.removeprefix("session-")))
+        except ValueError as error:
+            raise InternalError("unexpected runtime actor name") from error
+
+    async def _call(self, method: Callable[..., Awaitable[_Response]], request: Message, attempt: int = 0) -> _Response:
+        """Call a controller RPC, retrying only transient failures with a doubling back-off."""
+        try:
+            return await method(request, timeout=self.client.timeout, metadata=AUTHORIZATION_METADATA)
+        except grpc.aio.AioRpcError as error:
+            if error.code() not in _RETRYABLE_CODES or attempt == _ATTEMPTS - 1:
+                raise
+        await self._sleep(_BACKOFF_SECONDS * 2**attempt)
+        return await self._call(method, request, attempt + 1)
+
+    @staticmethod
+    def _versions(context: ServerCallContext) -> dict[str, int]:
+        return cast(dict[str, int], context.state.setdefault(VERSIONS_KEY, {}))
