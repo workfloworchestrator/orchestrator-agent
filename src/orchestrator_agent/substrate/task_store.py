@@ -15,9 +15,15 @@
 
 Ported from kagent's ``kagent.adk._task_store.KAgentTaskStore``. The store keeps the TaskStore rules of the substrate
 contract that a store can keep on its own; refusing sends and holding back the boundary event belong to the executor
-and request handler wrapped around it, which share this store's ``draining``/``aborted`` flags, its execution lock and
-the ``*_KEY`` request-state entries below:
+and request handler wrapped around it, which share this store's ``draining``/``aborted`` flags, its turn reservation,
+its execution lock and the ``*_KEY`` request-state entries below:
 
+- the session runs one turn at a time, from its admission until its boundary is settled: the request handler takes the
+  store's :class:`TurnReservation` when it admits a send, in the same synchronous stretch as the check that refuses a
+  send while one is held, and the store lets it go once that turn's boundary is settled (after the
+  ``BEFORE_SETTLE_KEY`` commit), or can no longer be (see :class:`TurnReservation` for every release). Unlike kagent's
+  reference, which refuses only while a native run holds the execution lock, two sends arriving together are never
+  both admitted, and no turn starts while the one before it is still committing its memory;
 - every save is an optimistic ``CreateTask``/``UpdateTask(expected_version)``, with the versions kept per request on
   ``ServerCallContext.state`` (rule 3);
 - a boundary state (completed, canceled, failed, rejected, input-required, auth-required) saved after the native run
@@ -30,7 +36,8 @@ the ``*_KEY`` request-state entries below:
 - the ``x-kagent-dispatch-id`` request header is forwarded as ``dispatch_id`` (rule 6);
 - on SIGTERM, :meth:`KAgentTaskStore.drain` refuses new sends, lets running work finish for a bounded time, aborts what
   is left, then reports idle (rule 7). The store's :class:`~orchestrator_agent.substrate.idle.IdleMonitor` counts the
-  admitted work the drain waits for, and reports a runtime that woke without work when idle reporting is enabled.
+  admitted work the drain waits for (a held reservation included), and reports a runtime that woke without work when
+  idle reporting is enabled.
 """
 
 from __future__ import annotations
@@ -67,9 +74,12 @@ __all__ = [
     "ON_UNSETTLED_KEY",
     "PERSISTED_KEY",
     "PRODUCER_KEY",
+    "RESERVATION_KEY",
     "RUNTIME_DRAINING_REASON",
     "VERSIONS_KEY",
     "KAgentTaskStore",
+    "TurnReservation",
+    "discard_unsettled_work",
 ]
 
 # Request-state entries the store shares with the executor and request handler wrapped around it.
@@ -83,6 +93,8 @@ PRODUCER_KEY = "kagent.task_store.producer"
 FAILED_SAVE_KEY = "kagent.task_store.failed_save"
 # The request's IdleActivity; a settled boundary save reports the settlement to it.
 IDLE_ACTIVITY_KEY = "kagent.task_store.idle_activity"
+# The TurnReservation the request handler took when it admitted the request's send.
+RESERVATION_KEY = "kagent.task_store.reservation"
 
 # Mirror RuntimeIdentityPath and DispatchHeader in kagent's go/api/a2a/runtime.go.
 IDENTITY_PATH = Path("/run/kagent/identity/name")
@@ -123,8 +135,13 @@ def _stop_producer(context: ServerCallContext) -> None:
         producer.cancel()
 
 
-async def _unsettled(context: ServerCallContext) -> None:
-    """Run the request's ``ON_UNSETTLED_KEY`` hook, once; its failure is logged and never hides the save's own."""
+async def discard_unsettled_work(context: ServerCallContext) -> None:
+    """Forget the request's turn: drop its ``BEFORE_SETTLE_KEY`` commit and run its ``ON_UNSETTLED_KEY`` hook, once.
+
+    Used wherever a turn's boundary will not be settled, so nothing of that turn is committed later. The hook's
+    failure is logged and never hides the error that led here.
+    """
+    context.state.pop(BEFORE_SETTLE_KEY, None)
     on_unsettled: OnUnsettled | None = context.state.pop(ON_UNSETTLED_KEY, None)
     if on_unsettled is None:
         return
@@ -138,6 +155,49 @@ def _first_save_pending(context: ServerCallContext) -> bool:
     """Whether the request's native run is waiting for its turn's first save (rule 2)."""
     persisted: asyncio.Event | None = context.state.get(PERSISTED_KEY)
     return persisted is not None and not persisted.is_set()
+
+
+class TurnReservation:
+    """The session's one turn, held from the admission of its send until its boundary is settled or abandoned.
+
+    :meth:`KAgentTaskStore.reserve` takes it synchronously, so of two sends arriving together only one is admitted. It
+    is released, by whichever comes first:
+
+    - the store, once the turn's boundary is settled (after the ``BEFORE_SETTLE_KEY`` commit), or once its
+      ``SettleTask`` failed after that commit;
+    - the store, when a save of the turn can no longer lead to a commit: an RPC that failed or may have failed (every
+      later save of the request is refused), a boundary whose save failed before its RPC (its commit is dropped), and
+      a save refused because an earlier one failed;
+    - the store, when the boundary of a cancel of the turn's task is settled, or its save fails (found by task id);
+    - the executor, when the turn's run ended without publishing a boundary (it raised, was cancelled, or never
+      started), after dropping the turn's commit; unless a cancel of the task is under way, whose boundary releases it;
+    - the request handler, when the request ended before the executor took the turn (an error before any producer
+      started, a refused follow-up, a client gone during setup), and when the handler is closed;
+    - the handler of a cancel of the turn's task, when that cancel ended.
+
+    A release is idempotent and acts only while this reservation is the one held, so a late release never frees the
+    next turn's. A run whose reservation a backstop released before the run began takes it again before running
+    (:meth:`KAgentTaskStore.claim`). While held it counts as admitted work for the idle monitor, so a drain waits for
+    the turn's settlement too.
+    """
+
+    def __init__(self, store: KAgentTaskStore, task_id: str | None) -> None:
+        self._store = store
+        # A follow-up names its task when it is admitted; a new task's id is known once the executor claims the turn.
+        self.task_id = task_id
+        # Whether the executor took the turn; until then the request handler releases it when the request ends.
+        self.claimed = False
+        # Whether a cancel of the task is under way; the cancel's boundary releases the reservation then.
+        self.cancelling = False
+        self._activity: IdleActivity | None = None
+
+    @property
+    def held(self) -> bool:
+        return self._store._reservation is self
+
+    def release(self) -> None:
+        """End the turn's hold on the session, if it still has it."""
+        self._store._release(self)
 
 
 class KAgentTaskStore(TaskStore):
@@ -155,7 +215,12 @@ class KAgentTaskStore(TaskStore):
         # Set by the drain: ``draining`` refuses new sends, ``aborted`` fails native runs still going.
         self.draining = False
         self.aborted = False
-        # Held by the executor around each native run; a send while it is held is refused.
+        # The turn the session runs, from its admission until its boundary is settled; a send while held is refused.
+        self._reservation: TurnReservation | None = None
+        self._reservation_free = asyncio.Event()
+        self._reservation_free.set()
+        # Held by the executor around each native run; a send while it is held is refused too, so a turn released
+        # early (it can commit nothing more) never overlaps the unwinding of its run.
         self._execution_lock = asyncio.Lock()
         # Set when the native run of a task has unwound; a boundary save waits for it before settling.
         self._executions: dict[str, asyncio.Event] = {}
@@ -192,6 +257,61 @@ class KAgentTaskStore(TaskStore):
         for turn in self._running_turns:
             turn.cancel()
 
+    def reserve(self, task_id: str | None = None) -> TurnReservation | None:
+        """Take the session's turn for a send, or ``None`` while a turn holds it or a native run still unwinds.
+
+        It never awaits: the check and the taking are one step, so two sends arriving together cannot both get it.
+        """
+        if self._reservation is not None or self._execution_lock.locked():
+            return None
+        reservation = TurnReservation(self, task_id)
+        self._hold(reservation)
+        return reservation
+
+    async def claim(self, reservation: TurnReservation, task_id: str) -> None:
+        """The executor starts ``reservation``'s turn of ``task_id``: hold it, taking it again if a backstop let it go.
+
+        A backstop releases a reservation whose request ended before its run began; should the SDK still run that
+        request, the run waits here until the session is free again, so it never overlaps another turn.
+        """
+        reservation.task_id = task_id
+        reservation.claimed = True
+        while not reservation.held:
+            if self._reservation is None:
+                self._hold(reservation)
+            else:
+                await self._reservation_free.wait()
+
+    def reservation_for(self, task_id: str) -> TurnReservation | None:
+        """The held reservation, when it is the turn of ``task_id``."""
+        reservation = self._reservation
+        return reservation if reservation is not None and reservation.task_id == task_id else None
+
+    def release_reservation(self) -> None:
+        """Release whatever turn holds the session; the request handler does this when it is closed."""
+        if self._reservation is not None:
+            self._reservation.release()
+
+    def _hold(self, reservation: TurnReservation) -> None:
+        self._reservation = reservation
+        self._reservation_free.clear()
+        reservation._activity = self.idle.begin()
+
+    def _release(self, reservation: TurnReservation) -> None:
+        if self._reservation is not reservation:
+            return
+        self._reservation = None
+        self._reservation_free.set()
+        activity, reservation._activity = reservation._activity, None
+        if activity is not None:
+            activity()
+
+    def _release_turn(self, task_id: str, context: ServerCallContext) -> None:
+        """Release the reservation of the request saving ``task_id``, or, for a cancel's request, that task's turn."""
+        reservation: TurnReservation | None = context.state.get(RESERVATION_KEY) or self.reservation_for(task_id)
+        if reservation is not None:
+            reservation.release()
+
     async def has_session(self) -> bool:
         """Report whether this runtime serves a session, rather than a local run or a template being prepared."""
         try:
@@ -212,6 +332,7 @@ class KAgentTaskStore(TaskStore):
         if failure := context.state.get(FAILED_SAVE_KEY):
             # Once a save is uncertain, the SDK must not replace that mutation
             # with a synthetic FAILED update at the same expected version.
+            self._release_turn(task.id, context)
             raise InternalError("task persistence failed") from failure
         # Read before anything is awaited: the SDK mutates its cached task in place.
         boundary = task.status.state in BOUNDARY_STATES
@@ -220,10 +341,11 @@ class KAgentTaskStore(TaskStore):
         except (Exception, asyncio.CancelledError):
             # Nothing reached the controller, so nothing is uncertain. The native run still stops: it must not
             # work past a failed save, nor wait forever for a first save that will not land. A boundary that is not
-            # saved is not settled: the run's staged work is discarded.
+            # saved is not settled: the run's staged work is discarded, so the turn can commit nothing any more.
             _stop_producer(context)
             if boundary:
-                await _unsettled(context)
+                await discard_unsettled_work(context)
+                self._release_turn(task.id, context)
             raise
         # The state this save persists, from the request's copy of the task.
         state = request.task.status.state
@@ -236,17 +358,26 @@ class KAgentTaskStore(TaskStore):
             # run too: it must not keep issuing tool work after persistence became unavailable or conflicted.
             _stop_producer(context)
             if state in BOUNDARY_STATES:
-                await _unsettled(context)
+                await discard_unsettled_work(context)
+            # Every later save of this request is refused, so nothing of its turn is committed any more.
+            self._release_turn(task.id, context)
             raise
         # Re-read the map: a cancellation drops this request's versions while a save is in flight.
         self._versions(context)[task.id] = result.version
         if state in _ACTIVE_STATES and (persisted := context.state.get(PERSISTED_KEY)):
             persisted.set()
         if context.state.get(NATIVE_SETTLED_KEY) and state in BOUNDARY_STATES:
-            await self._settle(task.id, session_id, result.version, context)
+            try:
+                await self._settle(task.id, session_id, result.version, context)
+            except Exception:
+                # The commit failed and was discarded, or it was made and SettleTask failed: either way the turn
+                # is over. (A cancelled settle may still be committing; closing the handler releases it then.)
+                self._release_turn(task.id, context)
+                raise
             activity: IdleActivity | None = context.state.get(IDLE_ACTIVITY_KEY)
             if activity is not None:
                 activity.settled()
+            self._release_turn(task.id, context)
 
     async def _save_request(
         self, task: a2a_pb2.Task, context: ServerCallContext
@@ -321,7 +452,7 @@ class KAgentTaskStore(TaskStore):
                 # The boundary landed but is not settled. Fail the request's later saves, so the SDK's fallback FAILED
                 # save cannot overwrite the saved boundary, and surface the failure to the caller.
                 context.state[FAILED_SAVE_KEY] = failure
-                await _unsettled(context)
+                await discard_unsettled_work(context)
                 raise InternalError("task persistence failed") from failure
         await self._call(
             self.client.task_store.SettleTask,

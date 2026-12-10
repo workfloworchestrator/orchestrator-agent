@@ -16,8 +16,11 @@
 Ported from kagent's ``kagent.core.a2a._task_store._PersistingRequestHandler``. It runs the agent's executor inside a
 :class:`~orchestrator_agent.substrate.executor.SettledExecutor` over a ``KAgentTaskStore`` and:
 
-- refuses a send before anything is persisted while the runtime drains (``KAGENT_RUNTIME_DRAINING``) or a turn is
-  going (``session already has active work``), so kagent's gateway may retry it (rule 1);
+- refuses a send before anything is persisted while the runtime drains (``KAGENT_RUNTIME_DRAINING``) or the session's
+  turn is taken (``session already has active work``), so kagent's gateway may retry it (rule 1). An admitted send
+  takes the store's :class:`~orchestrator_agent.substrate.task_store.TurnReservation` in the same synchronous stretch
+  as that check, and keeps it, past the end of the request for a send that returns early, until its turn is settled;
+  the handler releases it itself only when the request ends before the executor took the turn, and when closed;
 - reports a failed save as ``InternalError("task persistence failed")``, whether the SDK raised it or swallowed it;
 - holds an idle activity of the store's idle monitor for each request, so a drain waits for it and no idle countdown
   runs while it does.
@@ -43,8 +46,10 @@ from orchestrator_agent.substrate.executor import SettledExecutor
 from orchestrator_agent.substrate.task_store import (
     FAILED_SAVE_KEY,
     IDLE_ACTIVITY_KEY,
+    RESERVATION_KEY,
     RUNTIME_DRAINING_REASON,
     KAgentTaskStore,
+    TurnReservation,
 )
 
 __all__ = ["BUSY_MESSAGE", "SubstrateRequestHandler"]
@@ -52,12 +57,23 @@ __all__ = ["BUSY_MESSAGE", "SubstrateRequestHandler"]
 BUSY_MESSAGE = "session already has active work"
 
 
-def _admit(store: KAgentTaskStore) -> None:
-    """Refuse a send before anything is persisted, so the gateway may retry it."""
+def _admit(store: KAgentTaskStore, params: a2a_pb2.SendMessageRequest, context: ServerCallContext) -> TurnReservation:
+    """Take the session's turn for a send, or refuse it before anything is persisted, so the gateway may retry it.
+
+    Never awaits: the check and the reservation are one step.
+    """
     if store.draining:
         raise UnsupportedOperationError(RUNTIME_DRAINING_REASON)
-    if store._execution_lock.locked():
+    if (reservation := store.reserve(params.message.task_id or None)) is None:
         raise UnsupportedOperationError(BUSY_MESSAGE)
+    context.state[RESERVATION_KEY] = reservation
+    return reservation
+
+
+def _release_unclaimed(reservation: TurnReservation) -> None:
+    """The request ended before the executor took its turn (an error before any producer started, a client gone)."""
+    if not reservation.claimed:
+        reservation.release()
 
 
 def _raise_if_a_save_failed(context: ServerCallContext) -> None:
@@ -85,6 +101,13 @@ class SubstrateRequestHandler(DefaultRequestHandlerV2):
         )
         self.store = task_store
 
+    async def aclose(self) -> None:
+        """Shut the SDK's active tasks down, then release whatever turn still holds the session."""
+        try:
+            await super().aclose()
+        finally:
+            self.store.release_reservation()
+
     @validate_request_params
     async def on_cancel_task(
         self, params: a2a_pb2.CancelTaskRequest, context: ServerCallContext
@@ -99,6 +122,10 @@ class SubstrateRequestHandler(DefaultRequestHandlerV2):
             raise
         finally:
             end_activity()
+            # The cancel's boundary releases the turn it ends; should that boundary never have been saved, the cancel
+            # is over all the same.
+            if (reservation := self.store.reservation_for(params.id)) is not None and reservation.cancelling:
+                reservation.release()
         _raise_if_a_save_failed(context)
         return result
 
@@ -106,7 +133,7 @@ class SubstrateRequestHandler(DefaultRequestHandlerV2):
     async def on_message_send(
         self, params: a2a_pb2.SendMessageRequest, context: ServerCallContext
     ) -> a2a_pb2.Message | a2a_pb2.Task:
-        _admit(self.store)
+        reservation = _admit(self.store, params, context)
         # The execution holds an activity of its own, so a non-blocking send returning early does not start an idle
         # countdown while its turn goes on.
         end_activity = self.store.idle.begin()
@@ -117,6 +144,7 @@ class SubstrateRequestHandler(DefaultRequestHandlerV2):
             raise
         finally:
             end_activity()
+            _release_unclaimed(reservation)
         _raise_if_a_save_failed(context)
         return result
 
@@ -124,7 +152,7 @@ class SubstrateRequestHandler(DefaultRequestHandlerV2):
     async def on_message_send_stream(
         self, params: a2a_pb2.SendMessageRequest, context: ServerCallContext
     ) -> AsyncGenerator[Event, None]:
-        _admit(self.store)
+        reservation = _admit(self.store, params, context)
         end_activity = self.store.idle.begin()
         try:
             async for event in super().on_message_send_stream(params, context):
@@ -134,5 +162,6 @@ class SubstrateRequestHandler(DefaultRequestHandlerV2):
             raise
         finally:
             end_activity()
+            _release_unclaimed(reservation)
         # The SDK can end a subscription without raising a failed save, when its fallback FAILED save fails too.
         _raise_if_a_save_failed(context)

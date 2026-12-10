@@ -53,7 +53,7 @@ from orchestrator_agent.substrate.state_store import FileStateBackend, FileState
 from orchestrator_agent.substrate.task_store import FAILED_SAVE_KEY, NATIVE_SETTLED_KEY, KAgentTaskStore
 from orchestrator_agent.turn import ConversationLocks, SingleSessionTurns
 from tests.conftest import mock_event_stream
-from tests.substrate_fakes import EchoExecutor, FakeTaskStoreService, fake_controller, within
+from tests.substrate_fakes import EchoExecutor, FakeTaskStoreService, fake_controller, within, yield_to_the_loop
 
 SESSION_ID = str(uuid4())
 LOOPBACK = "127.0.0.1"
@@ -226,11 +226,15 @@ class Served:
     data_dir: Path
 
     async def send(
-        self, text: str, metadata: tuple[tuple[str, str], ...] = AUTHORIZED, context_id: str = ""
+        self, text: str, metadata: tuple[tuple[str, str], ...] = AUTHORIZED, context_id: str = "", task_id: str = ""
     ) -> a2a_pb2.SendMessageResponse:
         request = a2a_pb2.SendMessageRequest(
             message=a2a_pb2.Message(
-                message_id=str(uuid4()), role=a2a_pb2.ROLE_USER, parts=[a2a_pb2.Part(text=text)], context_id=context_id
+                message_id=str(uuid4()),
+                role=a2a_pb2.ROLE_USER,
+                parts=[a2a_pb2.Part(text=text)],
+                context_id=context_id,
+                task_id=task_id,
             )
         )
         response: a2a_pb2.SendMessageResponse = await self.client.SendMessage(request, metadata=metadata, timeout=10.0)
@@ -554,6 +558,140 @@ async def test_cancelling_a_running_turn_leaves_no_committed_state_and_no_staged
 
     assert "commit" not in faults.steps()
     assert not state_file(served.data_dir, "chat-1").exists()
+    assert staged_files(served.data_dir) == []
+
+
+# --- one turn at a time: a send before the session's turn has settled is refused (R21) -------------------------------
+
+BUSY = "session already has active work"
+FIRST, SECOND, THIRD = "list the ports", "only the active ones", "and the inactive ones"
+
+
+def saving(state: a2a_pb2.TaskState) -> Callable[[Any], bool]:
+    """Matches an ``UpdateTask`` request that saves ``state``."""
+    return lambda request: request.task.status.state == state
+
+
+def arrived(fake: FakeTaskStoreService, rpc: str, matches: Callable[[Any], bool]) -> Callable[[Any], bool]:
+    """A ``wait_for_call`` match: a call of ``rpc`` whose request ``matches`` has arrived, answered or held."""
+    return lambda _call: any(
+        call[0] == rpc and matches(request) for call, request in zip(fake.calls, fake.requests, strict=True)
+    )
+
+
+def remembered(agent: StubAgent, call: int) -> list[str]:
+    """The texts of the memory the agent's ``call``-th run started from."""
+    return [part.content for message in agent.calls[call]["message_history"] for part in message.parts]
+
+
+def refused_as_busy(outcome: object) -> bool:
+    return isinstance(outcome, grpc.aio.AioRpcError) and (outcome.code(), outcome.details()) == (
+        grpc.StatusCode.FAILED_PRECONDITION,
+        BUSY,
+    )
+
+
+Started = tuple[asyncio.Task[a2a_pb2.SendMessageResponse], list[asyncio.Event]]
+
+
+def send_the_first(served: Served) -> asyncio.Task[a2a_pb2.SendMessageResponse]:
+    return asyncio.create_task(served.send(FIRST, context_id="chat-1"))
+
+
+async def first_send_admitted(served: Served, agent: StubAgent) -> Started:
+    """The first send is admitted, and the SDK's first read of its task is in flight."""
+    held = served.fake.hold("GetTask")
+    first = send_the_first(served)
+    await within(served.fake.wait_for_call(lambda call: call[0] == "GetTask"))
+    return first, [held]
+
+
+async def first_turn_running(served: Served, agent: StubAgent) -> Started:
+    agent.hang = hang = asyncio.Event()
+    first = send_the_first(served)
+    await within(agent.started.wait())
+    return first, [hang]
+
+
+async def first_boundary_not_yet_saved(served: Served, agent: StubAgent) -> Started:
+    """The first turn staged its memory and its run stopped; its boundary ``UpdateTask`` has not landed."""
+    held = served.fake.hold("UpdateTask", saving(COMPLETED))
+    first = send_the_first(served)
+    await within(served.fake.wait_for_call(arrived(served.fake, "UpdateTask", saving(COMPLETED))))
+    return first, [held]
+
+
+async def first_boundary_saved_not_settled(served: Served, agent: StubAgent) -> Started:
+    """The first turn's boundary landed and its memory was committed; ``SettleTask`` has not answered."""
+    held = served.fake.hold("SettleTask")
+    first = send_the_first(served)
+    await within(served.fake.wait_for_call(lambda call: call[0] == "SettleTask"))
+    return first, [held]
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        pytest.param(first_send_admitted, id="first-send-admitted-its-task-being-read"),
+        pytest.param(first_turn_running, id="first-turn-running"),
+        pytest.param(first_boundary_not_yet_saved, id="first-run-stopped-its-boundary-not-saved"),
+        pytest.param(first_boundary_saved_not_settled, id="first-boundary-saved-not-settled"),
+    ],
+)
+async def test_a_send_before_the_sessions_turn_settled_is_refused_and_its_memory_kept(
+    serve: Callable[..., Any], start: Callable[[Served, StubAgent], Any]
+) -> None:
+    agent = StubAgent()
+
+    async with serve(agent) as served:
+        first, holds = await start(served, agent)
+        staged = staged_files(served.data_dir)
+
+        second: object
+        try:
+            second = await within(served.send(SECOND, context_id="chat-1"))
+        except grpc.aio.AioRpcError as error:
+            second = error
+
+        assert refused_as_busy(second)
+        assert staged_files(served.data_dir) == staged  # the refused send removed no staged memory of the first turn
+        for hold in holds:
+            hold.set()
+        answer = await within(first)
+        # Once the first turn settled, the session takes the next one, which starts from the first turn's memory.
+        third = await within(served.send(THIRD, context_id="chat-1"))
+
+    assert answer.task.status.state == third.task.status.state == a2a_pb2.TASK_STATE_COMPLETED
+    assert [call["question"] for call in agent.calls] == [FIRST, THIRD]
+    assert remembered(agent, 1) == [FIRST, f"Answer to: {FIRST}"]
+    # The refused send persisted nothing: every call to the controller is about the first or the third turn's task.
+    assert {call[1] for call in served.fake.calls if len(call) > 1} == {answer.task.id, third.task.id}
+    assert staged_files(served.data_dir) == []
+
+
+@pytest.mark.parametrize("offset", [0, 1, 3], ids=["together", "one-loop-step-apart", "three-loop-steps-apart"])
+async def test_two_sends_of_one_conversation_issued_together_run_one_turn(
+    serve: Callable[..., Any], offset: int
+) -> None:
+    agent = StubAgent()
+
+    async def send_later(text: str) -> a2a_pb2.SendMessageResponse:
+        await yield_to_the_loop(offset)
+        return await served.send(text, context_id="chat-1")
+
+    async with serve(agent) as served:
+        outcomes = await within(
+            asyncio.gather(served.send(FIRST, context_id="chat-1"), send_later(SECOND), return_exceptions=True)
+        )
+        third = await within(served.send(THIRD, context_id="chat-1"))
+
+    [answered] = [outcome for outcome in outcomes if isinstance(outcome, a2a_pb2.SendMessageResponse)]
+    assert sum(map(refused_as_busy, outcomes)) == 1
+    assert answered.task.status.state == third.task.status.state == a2a_pb2.TASK_STATE_COMPLETED
+    [winner, _] = [call["question"] for call in agent.calls]
+    assert remembered(agent, 1) == [winner, f"Answer to: {winner}"]
+    # Nothing was persisted for the refused send.
+    assert {call[1] for call in served.fake.calls if len(call) > 1} == {answered.task.id, third.task.id}
     assert staged_files(served.data_dir) == []
 
 
