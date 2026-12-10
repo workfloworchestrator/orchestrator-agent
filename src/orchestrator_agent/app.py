@@ -52,6 +52,10 @@ if TYPE_CHECKING:
 configure_logging()
 logger = structlog.get_logger(__name__)
 
+# The top-level modules the `substrate` extra installs; substrate mode cannot start without them.
+SUBSTRATE_EXTRA_MODULES = frozenset({"grpc", "grpc_health"})
+MISSING_SUBSTRATE_EXTRA = "AGENT_MODE=substrate needs the 'substrate' extra (the -substrate image)"
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
@@ -165,7 +169,13 @@ def create_app() -> FastAPI:
         app.add_middleware(AuthMiddleware, auth_manager=create_auth_manager())
         return app
 
-    from orchestrator_agent.substrate.lifespan import create_substrate_app
+    try:
+        from orchestrator_agent.substrate.lifespan import create_substrate_app
+    except ModuleNotFoundError as missing:
+        # The default image has no gRPC: name what is missing rather than the module that happened to need it first.
+        if (missing.name or "").partition(".")[0] not in SUBSTRATE_EXTRA_MODULES:
+            raise
+        raise RuntimeError(MISSING_SUBSTRATE_EXTRA) from missing
 
     return create_substrate_app(build_agent_executor, title="WFO Search Agent")
 
