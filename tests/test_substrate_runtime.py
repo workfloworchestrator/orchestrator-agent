@@ -12,8 +12,8 @@ os.environ.setdefault("DATABASE_URI", "postgresql://test:test@localhost:5432/tes
 
 import asyncio
 import socket
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager, closing
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, closing, contextmanager
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -26,10 +26,17 @@ from a2a.server.request_handlers.grpc_handler import DefaultGrpcServerCallContex
 from a2a.types import a2a_pb2, a2a_pb2_grpc
 from grpc_health.v1 import health_pb2, health_pb2_grpc
 
+from orchestrator_agent.substrate import runtime as runtime_module
 from orchestrator_agent.substrate.bootstrap import RuntimeSettings
 from orchestrator_agent.substrate.controller import ControllerClient
 from orchestrator_agent.substrate.handler import SubstrateRequestHandler
-from orchestrator_agent.substrate.runtime import HeaderCallContextBuilder, SubstrateRuntime
+from orchestrator_agent.substrate.runtime import (
+    A2A_SERVICE_NAME,
+    READINESS_READ_TIMEOUT,
+    HeaderCallContextBuilder,
+    SubstrateRuntime,
+    max_receive_message_length,
+)
 from orchestrator_agent.substrate.task_store import DISPATCH_HEADER, KAgentTaskStore
 from tests.substrate_fakes import FakeTaskStoreService, fake_controller
 
@@ -80,6 +87,31 @@ def free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def accepts_connections(port: int) -> bool:
+    with closing(socket.socket()) as sock:
+        return sock.connect_ex((LOOPBACK, port)) == 0
+
+
+def assert_port_is_free(port: int) -> None:
+    with closing(socket.socket()) as sock:
+        sock.bind((LOOPBACK, port))
+
+
+@contextmanager
+def occupied_port() -> Iterator[int]:
+    """A port something else listens on, on every IPv4 address, which the readiness listener cannot bind."""
+    with socket.create_server(("0.0.0.0", 0)) as taken:  # noqa: S104
+        yield int(taken.getsockname()[1])
+
+
+async def assert_grpc_is_down(port: int) -> None:
+    with pytest.raises(grpc.aio.AioRpcError):
+        async with grpc.aio.insecure_channel(f"{LOOPBACK}:{port}") as channel:
+            await a2a_pb2_grpc.A2AServiceStub(channel).GetExtendedAgentCard(
+                a2a_pb2.GetExtendedAgentCardRequest(), timeout=TIMEOUT, wait_for_ready=False
+            )
+
+
 async def probe(port: int, request: bytes) -> bytes:
     """Send ``request`` to the readiness listener and return everything it answers."""
     reader, writer = await asyncio.wait_for(asyncio.open_connection(LOOPBACK, port), TIMEOUT)
@@ -126,12 +158,67 @@ async def make_runtime(
         *,
         address: str = f"{LOOPBACK}:0",
         readiness_port: int = 0,
+        readiness_read_timeout: float = READINESS_READ_TIMEOUT,
         on_ready: Callable[[], Awaitable[None]] | None = None,
     ) -> SubstrateRuntime:
-        return SubstrateRuntime(handler, RUNTIME, address=address, readiness_port=readiness_port, on_ready=on_ready)
+        return SubstrateRuntime(
+            handler,
+            RUNTIME,
+            address=address,
+            readiness_port=readiness_port,
+            readiness_read_timeout=readiness_read_timeout,
+            on_ready=on_ready,
+        )
 
     yield build
     await handler.aclose()
+
+
+class ServerSpy:
+    """What the runtime does to its gRPC server, with hooks to run or fail at ``start`` and ``stop``."""
+
+    def __init__(self) -> None:
+        self.events: list[str] = []
+        self.on_start: Callable[[], Awaitable[None]] = self._nothing
+        self.on_stop: Callable[[], Awaitable[None]] = self._nothing
+        self.start_error: Exception | None = None
+        self.stop_error: Exception | None = None
+
+    @staticmethod
+    async def _nothing() -> None:
+        return None
+
+
+@pytest.fixture
+def server_spy(monkeypatch: pytest.MonkeyPatch) -> ServerSpy:
+    """Spy on every ``grpc.aio.server`` made from now on: request ``make_runtime`` first, so the fake controller isn't."""
+    spy = ServerSpy()
+    build_server = grpc.aio.server
+
+    def spied(*args: Any, **kwargs: Any) -> grpc.aio.Server:
+        server = build_server(*args, **kwargs)
+        start, stop = server.start, server.stop
+
+        async def spied_start() -> None:
+            spy.events.append("start")
+            await spy.on_start()
+            if spy.start_error:
+                raise spy.start_error
+            await start()
+
+        async def spied_stop(grace: float | None) -> None:
+            spy.events.append("stop")
+            await spy.on_stop()
+            await stop(grace)
+            if spy.stop_error:
+                raise spy.stop_error
+
+        server.start = spied_start  # type: ignore[method-assign]
+        server.stop = spied_stop  # type: ignore[method-assign]
+        return server
+
+    monkeypatch.setattr(grpc.aio, "server", spied)
+    return spy
 
 
 @asynccontextmanager
@@ -140,9 +227,17 @@ async def client_of(runtime: SubstrateRuntime) -> AsyncIterator[a2a_pb2_grpc.A2A
         yield a2a_pb2_grpc.A2AServiceStub(channel)
 
 
-async def test_readyz_is_ok_only_after_grpc_is_bound(make_runtime: Callable[..., SubstrateRuntime]) -> None:
+async def test_readyz_is_ok_only_after_grpc_is_bound(
+    make_runtime: Callable[..., SubstrateRuntime], server_spy: ServerSpy
+) -> None:
     port = free_port()
     runtime = make_runtime(readiness_port=port)
+    open_when_grpc_starts: list[bool] = []
+
+    async def record_readiness() -> None:
+        open_when_grpc_starts.append(accepts_connections(port))
+
+    server_spy.on_start = record_readiness
 
     with pytest.raises(OSError):
         await asyncio.open_connection(LOOPBACK, port)
@@ -152,6 +247,7 @@ async def test_readyz_is_ok_only_after_grpc_is_bound(make_runtime: Callable[...,
         answer = await probe(port, b"GET /readyz HTTP/1.1\r\n\r\n")
 
     assert answer == b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
+    assert open_when_grpc_starts == [False]
     with pytest.raises(OSError):
         await asyncio.open_connection(LOOPBACK, port)
 
@@ -297,8 +393,157 @@ async def test_the_runtime_is_stopped_on_exit(make_runtime: Callable[..., Substr
     runtime = make_runtime()
     async with runtime:
         port = runtime.grpc_port
-    with pytest.raises(grpc.aio.AioRpcError):
-        async with grpc.aio.insecure_channel(f"{LOOPBACK}:{port}") as channel:
-            await a2a_pb2_grpc.A2AServiceStub(channel).GetExtendedAgentCard(
-                a2a_pb2.GetExtendedAgentCardRequest(), timeout=TIMEOUT, wait_for_ready=False
-            )
+    await assert_grpc_is_down(port)
+
+
+@pytest.mark.parametrize(
+    ("max_content_length", "expected"),
+    [
+        pytest.param(0, -1, id="unset-is-unlimited"),
+        pytest.param(1024, 1024, id="limit-is-kept"),
+        pytest.param(2**31 - 1, 2**31 - 1, id="int32-max-is-kept"),
+        pytest.param(2**40, 2**31 - 1, id="beyond-int32-is-clamped"),
+    ],
+)
+def test_the_grpc_message_size_limit_follows_max_content_length(max_content_length: int, expected: int) -> None:
+    assert max_receive_message_length(max_content_length) == expected
+
+
+async def test_an_idle_readiness_connection_does_not_block_shutdown(
+    make_runtime: Callable[..., SubstrateRuntime],
+) -> None:
+    runtime = make_runtime()
+    await runtime.__aenter__()
+    reader, writer = await asyncio.wait_for(asyncio.open_connection(LOOPBACK, runtime.readiness_port), TIMEOUT)
+    try:
+        # The listener accepts in order, so once this probe is answered the idle connection has been accepted.
+        await probe(runtime.readiness_port, b"GET /readyz HTTP/1.1\r\n\r\n")
+
+        await asyncio.wait_for(runtime.__aexit__(None, None, None), TIMEOUT)
+
+        assert await asyncio.wait_for(reader.read(), TIMEOUT) == b""
+        await assert_grpc_is_down(runtime.grpc_port)
+    finally:
+        writer.close()
+
+
+async def test_a_probe_that_sends_nothing_is_dropped(make_runtime: Callable[..., SubstrateRuntime]) -> None:
+    async with make_runtime(readiness_read_timeout=0.05) as runtime:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(LOOPBACK, runtime.readiness_port), TIMEOUT)
+        try:
+            assert await asyncio.wait_for(reader.read(), TIMEOUT) == b""
+        finally:
+            writer.close()
+
+
+async def test_shutdown_stops_accepting_and_reports_not_serving_before_gRPC_stops(
+    make_runtime: Callable[..., SubstrateRuntime], server_spy: ServerSpy
+) -> None:
+    runtime = make_runtime()
+    seen: dict[str, object] = {}
+
+    async def record_state() -> None:
+        seen["readiness_open"] = accepts_connections(runtime.readiness_port)
+        seen["statuses"] = {
+            name: (await runtime._health.Check(health_pb2.HealthCheckRequest(service=name), None)).status  # type: ignore[arg-type]
+            for name in ("", A2A_SERVICE_NAME)
+        }
+
+    server_spy.on_stop = record_state
+    async with runtime:
+        pass
+
+    assert seen == {
+        "readiness_open": False,
+        "statuses": {
+            "": health_pb2.HealthCheckResponse.NOT_SERVING,
+            A2A_SERVICE_NAME: health_pb2.HealthCheckResponse.NOT_SERVING,
+        },
+    }
+
+
+async def test_gRPC_is_stopped_when_the_readiness_teardown_fails(
+    make_runtime: Callable[..., SubstrateRuntime], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    close = runtime_module.ReadinessListener.close
+
+    async def close_then_fail(self: runtime_module.ReadinessListener) -> None:
+        await close(self)
+        raise RuntimeError("close failed")
+
+    monkeypatch.setattr(runtime_module.ReadinessListener, "close", close_then_fail)
+    runtime = make_runtime()
+    await runtime.__aenter__()
+
+    with pytest.raises(RuntimeError, match="close failed"):
+        await runtime.__aexit__(None, None, None)
+
+    await assert_grpc_is_down(runtime.grpc_port)
+    assert_port_is_free(runtime.grpc_port)
+
+
+async def test_a_readiness_bind_failure_stops_the_grpc_server_it_follows(
+    make_runtime: Callable[..., SubstrateRuntime], server_spy: ServerSpy
+) -> None:
+    with occupied_port() as taken:
+        runtime = make_runtime(readiness_port=taken)
+
+        with pytest.raises(OSError):
+            await runtime.__aenter__()
+
+    assert server_spy.events == ["start", "stop"]
+    await assert_grpc_is_down(runtime.grpc_port)
+    assert_port_is_free(runtime.grpc_port)
+
+
+async def test_a_failing_stop_does_not_mask_the_startup_failure(
+    make_runtime: Callable[..., SubstrateRuntime], server_spy: ServerSpy
+) -> None:
+    server_spy.stop_error = RuntimeError("stop failed")
+    with occupied_port() as taken:
+        runtime = make_runtime(readiness_port=taken)
+
+        with pytest.raises(OSError):
+            await runtime.__aenter__()
+
+    assert server_spy.events == ["start", "stop"]
+    await assert_grpc_is_down(runtime.grpc_port)
+
+
+async def test_a_failing_grpc_start_leaves_nothing_running(
+    make_runtime: Callable[..., SubstrateRuntime], server_spy: ServerSpy
+) -> None:
+    port = free_port()
+    server_spy.start_error = RuntimeError("start failed")
+    runtime = make_runtime(readiness_port=port)
+
+    with pytest.raises(RuntimeError, match="start failed"):
+        await runtime.__aenter__()
+
+    # gRPC cannot release the port of a server that never started, so what is pinned is that it is told to stop.
+    assert server_spy.events == ["start", "stop"]
+    with pytest.raises(OSError):
+        await asyncio.open_connection(LOOPBACK, port)
+
+
+async def test_cancelling_the_readiness_start_stops_the_grpc_server(
+    make_runtime: Callable[..., SubstrateRuntime], server_spy: ServerSpy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waiting = asyncio.Event()
+
+    async def start_server_never_returns(*args: Any, **kwargs: Any) -> None:
+        waiting.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(asyncio, "start_server", start_server_never_returns)
+    runtime = make_runtime()
+    entering = asyncio.create_task(runtime.__aenter__())
+    await asyncio.wait_for(waiting.wait(), TIMEOUT)
+
+    entering.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(entering, TIMEOUT)
+
+    assert server_spy.events == ["start", "stop"]
+    await assert_grpc_is_down(runtime.grpc_port)
+    assert_port_is_free(runtime.grpc_port)

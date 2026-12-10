@@ -28,9 +28,10 @@ from __future__ import annotations
 import asyncio
 import socket
 from collections.abc import Awaitable, Callable
-from functools import partial
+from contextlib import suppress
 
 import grpc
+import structlog
 from a2a.auth.user import User
 from a2a.server.context import ServerCallContext
 from a2a.server.request_handlers.grpc_handler import DefaultGrpcServerCallContextBuilder, GrpcHandler
@@ -40,15 +41,20 @@ from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 from orchestrator_agent.substrate.bootstrap import RuntimeSettings
 from orchestrator_agent.substrate.handler import SubstrateRequestHandler
 
+logger = structlog.get_logger(__name__)
+
 READINESS_PORT = 8081
+# How long a probe may take to send its request line; one that sends nothing is dropped, so it cannot hold shutdown up.
+READINESS_READ_TIMEOUT = 5.0
 READINESS_REQUEST = b"GET /readyz "
 USER_HEADER = "x-user-id"
 SOURCE_HEADER = "x-kagent-source"
 SOURCE_STATE_KEY = "kagent_source"
 STOP_GRACE_SECONDS = 5
 A2A_SERVICE_NAME = a2a_pb2.DESCRIPTOR.services_by_name["A2AService"].full_name
-# gRPC's limit on a received message; what an unset ``max_content_length`` means is "no limit of ours".
+# gRPC reads its message size limit as a signed 32-bit integer.
 MAX_GRPC_MESSAGE_BYTES = 2**31 - 1
+UNLIMITED_GRPC_MESSAGE_BYTES = -1
 
 
 class GatewayUser(User):
@@ -80,31 +86,82 @@ class HeaderCallContextBuilder(DefaultGrpcServerCallContextBuilder):
         return call_context
 
 
+def max_receive_message_length(max_content_length: int) -> int:
+    """The ``grpc.max_receive_message_length`` for a ``max_content_length``.
+
+    ``0`` (unset) means unlimited, which gRPC spells ``-1``; a larger limit than gRPC can express is clamped to it.
+    """
+    return min(max_content_length or UNLIMITED_GRPC_MESSAGE_BYTES, MAX_GRPC_MESSAGE_BYTES)
+
+
 async def _ignore_readiness() -> None:
     """The ``on_ready`` of a runtime nothing listens to."""
 
 
-async def _answer_probe(
-    on_ready: Callable[[], Awaitable[None]], reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-) -> None:
-    """Answer one HTTP request: 200 to ``GET /readyz`` (after ``on_ready``), 404 to anything else."""
-    try:
-        ready = (await reader.readline()).startswith(READINESS_REQUEST)
+class ReadinessListener:
+    """A bare HTTP listener: 200 to ``GET /readyz`` (after ``on_ready``), 404 to anything else.
+
+    It tracks its open connections, so :meth:`close` ends them instead of waiting for clients that may never go away.
+    """
+
+    def __init__(self, on_ready: Callable[[], Awaitable[None]], read_timeout: float = READINESS_READ_TIMEOUT) -> None:
+        self._on_ready = on_ready
+        self._read_timeout = read_timeout
+        self._server: asyncio.Server | None = None
+        self._writers: set[asyncio.StreamWriter] = set()
+        self._closing = False
+
+    async def start(self, port: int) -> int:
+        """Listen on ``port`` and return the port bound; a port of 0 binds a different one per address family."""
+        self._server = await asyncio.start_server(self._serve, host=None, port=port)
+        sockets = sorted(self._server.sockets, key=lambda sock: sock.family != socket.AF_INET)
+        return int(sockets[0].getsockname()[1])
+
+    async def close(self) -> None:
+        """Stop accepting, end every open connection, and wait (for as long as a probe may take) for them to go."""
+        self._closing = True
+        if self._server is None:
+            return
+        self._server.close()
+        for writer in tuple(self._writers):
+            writer.close()
+        try:
+            await asyncio.wait_for(self._server.wait_closed(), self._read_timeout)
+        except TimeoutError:
+            logger.warning("readiness connections still open at shutdown", open=len(self._writers))
+
+    async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._writers.add(writer)
+        try:
+            if not self._closing:
+                with suppress(ConnectionError):
+                    await self._answer(reader, writer)
+        finally:
+            self._writers.discard(writer)
+            writer.close()
+            with suppress(ConnectionError):
+                await writer.wait_closed()
+
+    async def _answer(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            request_line = await asyncio.wait_for(reader.readline(), self._read_timeout)
+        except TimeoutError:
+            return  # a probe that sends nothing is just dropped
+        ready = request_line.startswith(READINESS_REQUEST)
         if ready:
-            await on_ready()
+            await self._on_ready()
         status = b"200 OK" if ready else b"404 Not Found"
         writer.write(b"HTTP/1.1 " + status + b"\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
         await writer.drain()
-    finally:
-        writer.close()
-        await writer.wait_closed()
 
 
 class SubstrateRuntime:
     """Serve ``handler`` over A2A gRPC, then answer readiness probes, from ``__aenter__`` to ``__aexit__``.
 
     ``grpc_port`` and ``readiness_port`` are the ports actually bound once entered, which is what a port of ``0``
-    resolves to. ``on_ready`` is awaited on every successful readiness probe.
+    resolves to. ``on_ready`` is awaited on every successful readiness probe. Whatever fails while entering leaves
+    nothing running; exiting closes the readiness listener, then reports every service NOT_SERVING, then stops gRPC,
+    and a failure in an earlier step never keeps a later one from running.
     """
 
     def __init__(
@@ -114,24 +171,38 @@ class SubstrateRuntime:
         *,
         address: str | None = None,
         readiness_port: int = READINESS_PORT,
+        readiness_read_timeout: float = READINESS_READ_TIMEOUT,
         on_ready: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._handler = handler
         self._runtime = runtime
         self._address = address or f"[::]:{runtime.port}"
         self._on_ready = on_ready or _ignore_readiness
+        self._readiness_read_timeout = readiness_read_timeout
         self.grpc_port = 0
         self.readiness_port = readiness_port
         self._server: grpc.aio.Server | None = None
         self._health = health.aio.HealthServicer()
-        self._readiness: asyncio.Server | None = None
+        self._readiness: ReadinessListener | None = None
 
     async def __aenter__(self) -> SubstrateRuntime:
+        started = False
+        try:
+            await self._start()
+            started = True
+        finally:
+            if not started:
+                await self._abandon()
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self._teardown()
+
+    async def _start(self) -> None:
         server = grpc.aio.server(
-            options=[
-                ("grpc.max_receive_message_length", min(self._runtime.max_content_length or -1, MAX_GRPC_MESSAGE_BYTES))
-            ]
+            options=[("grpc.max_receive_message_length", max_receive_message_length(self._runtime.max_content_length))]
         )
+        self._server = server  # from here on a failed start stops it
         a2a_pb2_grpc.add_A2AServiceServicer_to_server(  # type: ignore[no-untyped-call]  # generated, untyped
             GrpcHandler(self._handler, context_builder=HeaderCallContextBuilder()), server
         )
@@ -139,28 +210,29 @@ class SubstrateRuntime:
         await self.set_serving(True)
         self.grpc_port = self._bind(server)
         await server.start()
-        self._server = server
+        self._readiness = ReadinessListener(self._on_ready, self._readiness_read_timeout)
+        self.readiness_port = await self._readiness.start(self.readiness_port)
+
+    async def _abandon(self) -> None:
+        """Undo a failed start; what fails while doing so is logged, never raised over the failure that caused it."""
         try:
-            self._readiness = await asyncio.start_server(
-                partial(_answer_probe, self._on_ready), host=None, port=self.readiness_port
-            )
-        except OSError:
-            await self._stop()
-            raise
-        self.readiness_port = self._ipv4_port(self._readiness)
-        return self
+            await self._teardown()
+        except Exception:
+            logger.exception("cleaning up after a failed substrate runtime start failed")
 
-    async def __aexit__(self, *exc: object) -> None:
-        if self._readiness is not None:
-            self._readiness.close()
-            await self._readiness.wait_closed()
-        await self._stop()
+    async def _teardown(self) -> None:
+        try:
+            if self._readiness is not None:
+                await self._readiness.close()
+        finally:
+            await self._stop_grpc()
 
-    @staticmethod
-    def _ipv4_port(listener: asyncio.Server) -> int:
-        """The port of the IPv4 socket, which is what a probe uses; a port of 0 binds a different one per family."""
-        sockets = sorted(listener.sockets, key=lambda sock: sock.family != socket.AF_INET)
-        return int(sockets[0].getsockname()[1])
+    async def _stop_grpc(self) -> None:
+        try:
+            await self._health.enter_graceful_shutdown()  # every service name, the empty one included
+        finally:
+            if self._server is not None:
+                await self._server.stop(grace=STOP_GRACE_SECONDS)
 
     def _bind(self, server: grpc.aio.Server) -> int:
         """Bind ``server`` to the address; gRPC reports a failure as a port of 0 or as a ``RuntimeError``."""
@@ -177,8 +249,3 @@ class SubstrateRuntime:
         """Report the A2A service SERVING, or NOT_SERVING (a runtime that is draining)."""
         status = health_pb2.HealthCheckResponse.SERVING if serving else health_pb2.HealthCheckResponse.NOT_SERVING
         await self._health.set(A2A_SERVICE_NAME, status)
-
-    async def _stop(self) -> None:
-        await self.set_serving(False)
-        if self._server is not None:
-            await self._server.stop(grace=STOP_GRACE_SECONDS)
