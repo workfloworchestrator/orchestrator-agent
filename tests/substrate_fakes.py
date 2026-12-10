@@ -2,7 +2,8 @@
 
 ``fake_controller()`` serves a :class:`FakeTaskStoreService` on a real ``grpc.aio`` server bound to an ephemeral local
 port and yields a real :class:`ControllerClient` connected to it, so the tests exercise the wire, the metadata and the
-status codes exactly as the store sees them in a pod.
+status codes exactly as the store sees them in a pod. ``fake_bootstrap()`` does the same for a
+:class:`FakeBootstrapService` and yields the URL of its server, which is what a bootstrap descriptor carries.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ import grpc
 from a2a.types import a2a_pb2
 
 from orchestrator_agent.substrate.controller import ControllerClient
-from orchestrator_agent.substrate.stubs import task_store_pb2, task_store_pb2_grpc
+from orchestrator_agent.substrate.stubs import bootstrap_pb2, bootstrap_pb2_grpc, task_store_pb2, task_store_pb2_grpc
 
 
 class FakeTaskStoreService(task_store_pb2_grpc.TaskStoreServiceServicer):
@@ -115,4 +116,49 @@ async def fake_controller() -> AsyncIterator[tuple[ControllerClient, FakeTaskSto
         yield client, fake
     finally:
         await client.aclose()
+        await server.stop(None)
+
+
+class FakeBootstrapService(bootstrap_pb2_grpc.BootstrapServiceServicer):
+    """A BootstrapService serving ``bundle``, with scripted failures.
+
+    ``calls`` counts the ``GetBootstrapConfig`` calls in arrival order, including the ones a scripted failure rejects;
+    ``metadata`` holds each call's ``authorization`` metadata in the same order.
+    """
+
+    def __init__(self, bundle: bootstrap_pb2.BootstrapBundle | None = None) -> None:
+        self.bundle = bundle or bootstrap_pb2.BootstrapBundle()
+        self.calls: list[tuple[Any, ...]] = []
+        self.metadata: list[tuple[tuple[str, str], ...]] = []
+        self._failures: deque[grpc.StatusCode] = deque()
+
+    def fail(self, code: grpc.StatusCode, times: int = 1) -> None:
+        """Reject the next ``times`` calls with ``code``."""
+        self._failures.extend([code] * times)
+
+    async def GetBootstrapConfig(
+        self,
+        request: bootstrap_pb2.BootstrapServiceGetBootstrapConfigRequest,
+        context: grpc.aio.ServicerContext,
+    ) -> bootstrap_pb2.BootstrapServiceGetBootstrapConfigResponse:
+        self.calls.append(("GetBootstrapConfig",))
+        self.metadata.append(
+            tuple((item.key, item.value) for item in context.invocation_metadata() if item.key == "authorization")
+        )
+        if self._failures:
+            await context.abort(self._failures.popleft(), "scripted GetBootstrapConfig failure")
+        return bootstrap_pb2.BootstrapServiceGetBootstrapConfigResponse(bundle=self.bundle)
+
+
+@asynccontextmanager
+async def fake_bootstrap() -> AsyncIterator[tuple[str, FakeBootstrapService]]:
+    """Serve a fresh :class:`FakeBootstrapService` locally and yield its URL with the service."""
+    fake = FakeBootstrapService()
+    server = grpc.aio.server()
+    bootstrap_pb2_grpc.add_BootstrapServiceServicer_to_server(fake, server)
+    port = server.add_insecure_port("localhost:0")
+    await server.start()
+    try:
+        yield f"http://localhost:{port}", fake
+    finally:
         await server.stop(None)
