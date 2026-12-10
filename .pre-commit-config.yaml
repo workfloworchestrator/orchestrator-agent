@@ -37,7 +37,8 @@ repos:
         args:
           - --no-warn-unused-ignores
           - --allow-untyped-decorators
-        exclude: (test/.*)
+        # generated stubs: callers are checked against the .pyi files, so pre-commit must not hand mypy the .py twins
+        exclude: (test/.*|substrate/stubs/.*_pb2(_grpc)?\.py$)
   - repo: https://github.com/pre-commit/pygrep-hooks
     rev: v1.10.0
     hooks:
