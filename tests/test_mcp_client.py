@@ -21,6 +21,7 @@ from pydantic_core import SchemaValidator, core_schema
 
 from orchestrator_agent import mcp_client
 from orchestrator_agent.auth import token_manager
+from orchestrator_agent.form_fill.widgets.source import CoreApi
 from orchestrator_agent.mcp_client import (
     NoPersonTokenError,
     _ContextVarBearerAuth,
@@ -31,15 +32,10 @@ from orchestrator_agent.mcp_client import (
     explain_core_rejection,
     forbid_service_token_for_runs,
     inline_argument_refs,
+    is_no_person_token,
     service_identity,
 )
-
-
-@pytest.fixture(autouse=True)
-def _service_token_allowed_again():
-    """No test leaks the substrate's ban on the service token to the others."""
-    yield
-    mcp_client._allow_service_token_for_runs()
+from orchestrator_agent.relations import post_to_core
 
 
 @pytest.mark.parametrize("token,expected", [("tok-123", "tok-123"), (None, None)])
@@ -237,6 +233,36 @@ def test_service_identity_ends_with_its_block_even_when_it_raises():
             raise ValueError("boom")
 
     assert mcp_client._service_identity.get() is False
+
+
+@pytest.mark.parametrize("blank", [pytest.param("", id="empty"), pytest.param("   ", id="whitespace")])
+async def test_forbidden_service_token_treats_a_blank_person_token_as_none(service_token, blank):
+    get_token, refresh_token = service_token
+    forbid_service_token_for_runs()
+    sent: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200)
+
+    for auth, bound in ((_ContextVarBearerAuth(blank), None), (_ContextVarBearerAuth(), blank)):
+        with bind_outbound_token(bound):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler), auth=auth) as client:
+                with pytest.raises(NoPersonTokenError):
+                    await client.get("https://core.example.com/mcp/")
+
+    assert sent == []
+    get_token.assert_not_awaited()
+    refresh_token.assert_not_awaited()
+
+
+async def test_without_the_ban_a_whitespace_token_is_sent_as_before(service_token):
+    get_token, _ = service_token
+
+    _, seen = await _run_request(_ContextVarBearerAuth("   "), lambda _attempt: httpx.Response(200))
+
+    assert seen == ["Bearer    "]  # as before: a token is sent whatever it holds
+    get_token.assert_not_awaited()
 
 
 async def test_without_the_ban_the_service_token_is_the_fallback_as_before(service_token):
@@ -477,3 +503,111 @@ async def test_core_toolset_sends_schemas_without_argument_level_references(monk
 
     assert tools["search"].tool_def.parameters_json_schema["properties"]["filters"] == TREE
     assert tool.tool_def.parameters_json_schema["properties"]["filters"] == {"$ref": "#/$defs/Tree"}  # not mutated
+
+
+# --- is_no_person_token: the error as it arrives, wrapped or not ---------------------------------------------------
+
+
+def _chained(attribute: str) -> BaseException:
+    inner = NoPersonTokenError("no token")
+    outer = RuntimeError("Client failed to connect")
+    setattr(outer, attribute, inner)
+    return outer
+
+
+def _cycle() -> BaseException:
+    first, second = RuntimeError("first"), RuntimeError("second")
+    first.__cause__, second.__context__ = second, first
+    return first
+
+
+@pytest.mark.parametrize(
+    "error,expected",
+    [
+        pytest.param(NoPersonTokenError("x"), True, id="itself"),
+        pytest.param(_chained("__cause__"), True, id="cause"),
+        pytest.param(_chained("__context__"), True, id="context"),
+        pytest.param(ExceptionGroup("g", [ValueError("a"), NoPersonTokenError("x")]), True, id="in-a-group"),
+        pytest.param(
+            ExceptionGroup("outer", [ValueError("a"), ExceptionGroup("inner", [NoPersonTokenError("x")])]),
+            True,
+            id="in-a-nested-group",
+        ),
+        pytest.param(BaseExceptionGroup("g", [KeyboardInterrupt(), NoPersonTokenError("x")]), True, id="base-group"),
+        pytest.param(ValueError("unrelated"), False, id="unrelated"),
+        pytest.param(RuntimeError("Client failed to connect"), False, id="a-connect-failure-of-another-kind"),
+        pytest.param(ExceptionGroup("g", [ValueError("a"), KeyError("b")]), False, id="group-without-it"),
+        pytest.param(_cycle(), False, id="cycle-terminates"),
+    ],
+)
+def test_is_no_person_token(error, expected):
+    assert is_no_person_token(error) is expected
+
+
+def test_is_no_person_token_terminates_on_a_cycle_that_holds_it():
+    error = _cycle()
+    cause = cast(BaseException, error.__cause__)
+    cause.__cause__ = NoPersonTokenError("x")
+    assert is_no_person_token(error) is True
+
+
+# --- The ban through the real paths: the form-option fetch and the GraphQL post --------------------------------------
+
+
+@pytest.fixture
+def core_requests() -> list[httpx.Request]:
+    return []
+
+
+@pytest.fixture
+def core_transport(core_requests):
+    def handler(request: httpx.Request) -> httpx.Response:
+        core_requests.append(request)
+        return httpx.Response(200, json={"data": {}})
+
+    return httpx.MockTransport(handler)
+
+
+async def _core_api_get(transport):
+    api = CoreApi("http://core", transport=transport)
+    try:
+        return await api("/api/x")
+    finally:
+        await api.aclose()
+
+
+async def _graphql_post(transport):
+    return await post_to_core({"query": "{ x }"}, transport=transport)
+
+
+_DIRECT_PATHS = [pytest.param(_core_api_get, id="core-api"), pytest.param(_graphql_post, id="graphql")]
+
+
+@pytest.mark.parametrize("call", _DIRECT_PATHS)
+async def test_forbidden_service_token_fails_closed_on_the_direct_core_paths(
+    service_token, core_transport, core_requests, call
+):
+    get_token, refresh_token = service_token
+    forbid_service_token_for_runs()
+
+    with pytest.raises(Exception) as raised:  # noqa: PT011 - the type is what is asserted next
+        await call(core_transport)
+
+    assert is_no_person_token(raised.value)
+    assert core_requests == []
+    get_token.assert_not_awaited()
+    refresh_token.assert_not_awaited()
+
+
+@pytest.mark.parametrize("call", _DIRECT_PATHS)
+async def test_forbidden_service_token_still_lets_the_direct_core_paths_run_as_the_person(
+    service_token, core_transport, core_requests, call
+):
+    get_token, _ = service_token
+    forbid_service_token_for_runs()
+
+    with bind_outbound_token("person"):
+        await call(core_transport)
+
+    assert [r.headers["authorization"] for r in core_requests] == ["Bearer person"]
+    get_token.assert_not_awaited()

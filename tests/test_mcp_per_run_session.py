@@ -27,7 +27,13 @@ from pydantic_ai.messages import ToolReturnPart
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.test import TestModel
 
-from orchestrator_agent.mcp_client import bind_outbound_token, build_core_toolset, run_copy
+from orchestrator_agent.mcp_client import (
+    bind_outbound_token,
+    build_core_toolset,
+    forbid_service_token_for_runs,
+    is_no_person_token,
+    run_copy,
+)
 
 SLOW = 0.3  # long enough for runs started a moment apart to overlap
 
@@ -41,6 +47,20 @@ def _free_port() -> int:
 def _header(ctx: Context[Any, Any, Any], name: str) -> str:
     request = ctx.request_context.request
     return request.headers.get(name, "<none>") if request is not None else "<no request>"
+
+
+_CORE_REQUESTS: list[str] = []  # the path of each HTTP request the fake core received
+
+
+def _recording(app: Any) -> Any:
+    """``app`` as an ASGI app that notes each HTTP request it receives, so a test can show that none reached it."""
+
+    async def recorded(scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "http":
+            _CORE_REQUESTS.append(scope["path"])
+        await app(scope, receive, send)
+
+    return recorded
 
 
 @pytest.fixture(scope="module")
@@ -59,7 +79,7 @@ def core_url() -> Iterator[str]:
         return _header(ctx, "mcp-session-id")
 
     server = uvicorn.Server(
-        uvicorn.Config(fake_core.streamable_http_app(), host="127.0.0.1", port=port, log_level="error")
+        uvicorn.Config(_recording(fake_core.streamable_http_app()), host="127.0.0.1", port=port, log_level="error")
     )
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
@@ -178,3 +198,62 @@ async def test_calls_outside_a_run_use_the_token_bound_at_the_call(toolset):
 async def test_the_tool_list_is_readable_outside_a_run(toolset):
     # what verify_tool_contract does at startup, with no run and no person
     assert "whoami" in {tool.name for tool in await toolset.list_tools()}
+
+
+# --- With the service token forbidden (substrate mode): no person's token, no call --------------------------------
+
+
+@pytest.fixture
+def core_requests() -> list[str]:
+    _CORE_REQUESTS.clear()
+    return _CORE_REQUESTS
+
+
+async def _list_tools(toolset: Any) -> Any:
+    return await toolset.list_tools()
+
+
+async def _call_tool(toolset: Any) -> Any:
+    return await toolset.direct_call_tool("whoami", {})
+
+
+async def _run_agent(toolset: Any) -> Any:
+    return await _agent(toolset).run("who am I")
+
+
+_THROUGH_THE_TOOLSET = [
+    pytest.param(_list_tools, id="list_tools"),
+    pytest.param(_call_tool, id="direct_call_tool"),
+    pytest.param(_run_agent, id="agent-run"),
+]
+
+
+@pytest.mark.parametrize("call", _THROUGH_THE_TOOLSET)
+@pytest.mark.parametrize("blank", [pytest.param(None, id="no-token"), pytest.param("  ", id="blank-token")])
+async def test_forbidden_service_token_refuses_a_call_with_no_person_token_and_sends_nothing(
+    toolset, core_requests, call, blank
+):
+    forbid_service_token_for_runs()
+
+    with bind_outbound_token(blank), pytest.raises(Exception) as raised:  # noqa: PT011
+        await call(toolset)
+
+    # FastMCP wraps it in a RuntimeError; the helper looks through the wrapping
+    assert is_no_person_token(raised.value), repr(raised.value)
+    assert core_requests == []
+
+
+@pytest.mark.parametrize("call", _THROUGH_THE_TOOLSET[:2])
+async def test_forbidden_service_token_still_calls_core_as_the_person(toolset, core_requests, call):
+    forbid_service_token_for_runs()
+
+    with bind_outbound_token("token-A"):
+        await call(toolset)
+
+    assert core_requests, "core was never called"
+
+
+async def test_forbidden_service_token_runs_for_a_person_as_that_person(toolset):
+    forbid_service_token_for_runs()
+
+    assert await _run_as(_agent(toolset), "token-A") == "Bearer token-A"

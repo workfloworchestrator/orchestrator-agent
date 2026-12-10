@@ -33,8 +33,14 @@ session as the person whose token is bound.
 
 With no token bound, the service (client-credentials) token from :mod:`orchestrator_agent.auth` is used, unless the
 process has called :func:`forbid_service_token_for_runs` (substrate mode does, at startup): then a call with no
-person's token fails with :class:`NoPersonTokenError` rather than reach core as the service. The one exception is
-:func:`service_identity`, for the startup contract check, which lists tool definitions for no person.
+person's token (a blank one is none) is refused rather than made as the service, and nothing is sent to core. The one
+exception is :func:`service_identity`, for the startup contract check, which lists tool definitions for no person.
+
+The refusal is a :class:`NoPersonTokenError`, but it does not always reach the caller as one. A direct HTTP call
+(:class:`CoreApi <orchestrator_agent.form_fill.widgets.source.CoreApi>`, GraphQL) raises it as it is; the MCP client
+wraps it: FastMCP raises a ``RuntimeError("Client failed to connect: ...")`` whose cause chain (inside an exception
+group) holds the ``NoPersonTokenError``. Use :func:`is_no_person_token` to recognise it whichever way it arrives;
+never test for the type alone.
 """
 
 from __future__ import annotations
@@ -75,7 +81,34 @@ _service_identity: contextvars.ContextVar[bool] = contextvars.ContextVar("wfo_se
 
 
 class NoPersonTokenError(Exception):
-    """A call to core had no person's token, and the service token may not stand in for it."""
+    """A call to core had no person's token, and the service token may not stand in for it.
+
+    The MCP client may re-raise it wrapped (see :func:`is_no_person_token`), so do not catch this type alone.
+    """
+
+
+def is_no_person_token(error: BaseException) -> bool:
+    """Whether ``error`` is, or was caused by, a :class:`NoPersonTokenError`.
+
+    FastMCP re-raises a failure to connect as a ``RuntimeError``, with the original in its ``__cause__`` chain and
+    inside an exception group, so the type alone would miss it on the MCP path. This looks through ``__cause__``,
+    ``__context__`` and the members of exception groups, at any depth, visits each error once (a cycle ends) and
+    never raises.
+    """
+    pending: list[BaseException] = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        seen.add(id(current))
+        if isinstance(current, NoPersonTokenError):
+            return True
+        members = current.exceptions if isinstance(current, BaseExceptionGroup) else ()
+        pending.extend(
+            linked
+            for linked in (current.__cause__, current.__context__, *members)
+            if linked is not None and id(linked) not in seen
+        )
+    return False
 
 
 def forbid_service_token_for_runs() -> None:
@@ -121,7 +154,8 @@ def bind_outbound_token(token: str | None) -> Generator[None, None, None]:
     own (see :func:`build_core_toolset`), so runs for different people never share one.
 
     Passing ``None`` is a no-op (the service token is used instead, unless :func:`forbid_service_token_for_runs`
-    was called: then the call fails with :class:`NoPersonTokenError`).
+    was called: then the call is refused with a :class:`NoPersonTokenError`, which the MCP client may wrap; see
+    :func:`is_no_person_token`).
     """
     reset_token = _outbound_token.set(token)
     try:
@@ -202,7 +236,7 @@ class _ContextVarBearerAuth(httpx.Auth):
 
     async def async_auth_flow(self, request: httpx.Request) -> AsyncGenerator[httpx.Request, httpx.Response]:
         per_run_token = self._token if self._token is not None else _outbound_token.get()
-        if not per_run_token and _service_token_forbidden and not _service_identity.get():
+        if _service_token_forbidden and not _service_identity.get() and not (per_run_token or "").strip():
             raise NoPersonTokenError("no person's token reached the agent; Core is not called as the service")
         token = per_run_token if per_run_token is not None else await token_manager.get_token()
         if token:
@@ -411,8 +445,11 @@ def build_core_toolset() -> MCPToolset[Any]:
     """Build the MCPToolset template pointed at orchestrator-core's ``/mcp``.
 
     Every agent run enters a copy of it with a session of its own, authenticated as the person the run belongs to
-    (:func:`bind_outbound_token`), or with the service token when none is bound. Runs for different people therefore
-    never share a session, and so never share a token. See :class:`_CoreToolset` for calls outside a run.
+    (:func:`bind_outbound_token`), or with the service token when none is bound; once the service token is forbidden
+    (:func:`forbid_service_token_for_runs`) a session with no person's token cannot be opened, and the failure is a
+    ``RuntimeError`` from FastMCP whose cause chain holds the :class:`NoPersonTokenError` (see
+    :func:`is_no_person_token`). Runs for different people therefore never share a session, and so never share a
+    token. See :class:`_CoreToolset` for calls outside a run.
     The tool schemas are sent with each argument's ``$ref`` inlined (see :func:`inline_argument_refs`); a model that
     still sends stringified JSON in an object argument has it decoded before the call (see
     :func:`decode_stringified_json`), and core's validation rejections are reworded for the model (see
@@ -482,6 +519,7 @@ __all__ = [
     "bind_outbound_token",
     "build_core_toolset",
     "forbid_service_token_for_runs",
+    "is_no_person_token",
     "run_copy",
     "service_identity",
     "verify_tool_contract",
