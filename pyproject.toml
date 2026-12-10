@@ -31,12 +31,14 @@ otel = [
 substrate = [
     "a2a-sdk[grpc]>=1.1.5,<2",
     "grpcio>=1.86,<2",
+    "grpcio-health-checking>=1.86,<2",
     "protobuf>=7.35.1,<8",
 ]
 
 [dependency-groups]
 dev = [
     "a2a-sdk[grpc]>=1.1.5,<2",  # the substrate tests; the substrate extra is not installed in CI's default variant
+    "grpcio-health-checking>=1.86,<2",  # the substrate gRPC health servicer
     "grpcio-tools>=1.60",  # regenerates the substrate gRPC stubs from the vendored protos
     "mypy>=1.9",
     "opentelemetry-sdk>=1.30",  # the OTEL_ENABLED tests run a real provider and exporter; the otel extra is not installed in CI
