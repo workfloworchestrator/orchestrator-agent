@@ -26,9 +26,13 @@ otel = [
     "opentelemetry-sdk>=1.30",
     "opentelemetry-exporter-otlp-proto-http>=1.30",
 ]
+# Substrate mode (AGENT_MODE=substrate): the agent as a kagent 1.0 Harness, which talks gRPC to the control plane.
+substrate = ["a2a-sdk[grpc]>=1.1.5,<2"]
 
 [dependency-groups]
 dev = [
+    "a2a-sdk[grpc]>=1.1.5,<2",  # the substrate tests; the substrate extra is not installed in CI's default variant
+    "grpcio-tools>=1.60",  # regenerates the substrate gRPC stubs from the vendored protos
     "mypy>=1.9",
     "opentelemetry-sdk>=1.30",  # the OTEL_ENABLED tests run a real provider and exporter; the otel extra is not installed in CI
     "opentelemetry-exporter-otlp-proto-http>=1.30",

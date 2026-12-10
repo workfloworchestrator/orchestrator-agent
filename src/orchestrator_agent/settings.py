@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings
@@ -64,6 +64,18 @@ class AgentSettings(BaseSettings):
         default="",
         description="Optional operator-supplied domain knowledge appended to the agent system prompt "
         "(e.g. identifier conventions and their filter fields). Empty disables the section.",
+    )
+    AGENT_MODE: Literal["standalone", "substrate"] = Field(
+        default="standalone",
+        description="How the agent runs. 'standalone' is the HTTP service with the AG-UI, A2A and MCP adapters. "
+        "'substrate' runs it as a kagent Harness, with kagent's control plane holding the A2A tasks. 'substrate' "
+        "needs the 'substrate' extra. Always set explicitly, never detected.",
+    )
+    SUBSTRATE_DATA_DIR: Path = Field(
+        default=Path("/data"),
+        description="Directory the agent keeps its state in when AGENT_MODE is 'substrate': the conversation memory "
+        "and the plan state. It must exist and be writable, and should be on the Harness's persistent volume. "
+        "Startup fails otherwise.",
     )
     OAUTH2_OUTBOUND_ACTIVE: bool | None = Field(
         default=None,
