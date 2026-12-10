@@ -205,6 +205,27 @@ class ConversationLocks:
         return retried
 
 
+class SingleSessionTurns(ConversationLocks):
+    """The turns of a substrate Session: one at a time, so no turn supersedes, waits for or shares with another.
+
+    The Session's one active turn is serialised by the substrate's settled executor (a send while a turn runs is
+    refused), so there is nothing to gate here: ``turn`` takes no hold and cancels nothing, and ``shared`` and
+    ``exclusive`` hold nothing.
+    """
+
+    @asynccontextmanager
+    async def turn(
+        self, conversation: str, *, supersede: bool = False, request: str = "", exclusive: bool = True
+    ) -> AsyncGenerator[None, None]:
+        yield
+
+    def shared(self, conversation: str) -> Any:
+        return nullcontext()
+
+    def exclusive(self, conversation: str) -> Any:
+        return nullcontext()
+
+
 def request_key(text: str | None) -> str:
     """The form of a request's text in which a retry equals the request it retries: whitespace-normalised."""
     return " ".join((text or "").split())

@@ -1,0 +1,899 @@
+"""The agent as a substrate runtime's executor: its turns over gRPC, their memory on ``/data``, and who Core sees.
+
+The agent's turn is stubbed as in ``tests/test_concurrent_requests.py`` (a scripted event stream); everything around it is
+real: ``WFOAgentExecutor`` with the file backend, inside the ``SettledExecutor`` and ``SubstrateRequestHandler``, over a
+``KAgentTaskStore`` on :class:`tests.substrate_fakes.FakeTaskStoreService`, served by a ``SubstrateRuntime`` on
+ephemeral local ports. ``tmp_path`` is ``SUBSTRATE_DATA_DIR``.
+"""
+
+from __future__ import annotations
+
+import os
+
+os.environ.setdefault("DATABASE_URI", "postgresql://test:test@localhost:5432/test")
+
+import asyncio
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock
+from uuid import UUID, uuid4
+
+import grpc
+import pytest
+from a2a.server.agent_execution import AgentExecutor, RequestContext
+from a2a.server.context import ServerCallContext
+from a2a.server.events import EventQueueLegacy
+from a2a.types import Message, Part, Role, SendMessageRequest, Task, a2a_pb2, a2a_pb2_grpc
+from a2a.utils.errors import InternalError
+from fastapi import FastAPI
+from orchestrator.core.db import WrappedDatabase
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.run import AgentRunResultEvent
+
+from orchestrator_agent import app as app_module
+from orchestrator_agent import mcp_client
+from orchestrator_agent.adapters.a2a.adapter import NO_PERSON_TOKEN_MESSAGE, WFOAgentExecutor
+from orchestrator_agent.mcp_client import NoPersonTokenError
+from orchestrator_agent.persistence import PostgresStateBackend, StatePersistence
+from orchestrator_agent.security import AuthMiddleware
+from orchestrator_agent.settings import agent_settings
+from orchestrator_agent.settle_hook import BEFORE_SETTLE_KEY, ON_UNSETTLED_KEY, PERSISTED_KEY
+from orchestrator_agent.state import Reply, SearchState
+from orchestrator_agent.substrate import lifespan as lifespan_module
+from orchestrator_agent.substrate import task_store as task_store_module
+from orchestrator_agent.substrate.bootstrap import RuntimeSettings
+from orchestrator_agent.substrate.controller import ControllerClient
+from orchestrator_agent.substrate.handler import SubstrateRequestHandler
+from orchestrator_agent.substrate.identity import person_token
+from orchestrator_agent.substrate.runtime import SubstrateRuntime
+from orchestrator_agent.substrate.state_store import FileStateBackend, FileStatePersistence, conversation_digest
+from orchestrator_agent.substrate.task_store import FAILED_SAVE_KEY, NATIVE_SETTLED_KEY, KAgentTaskStore
+from orchestrator_agent.turn import ConversationLocks, SingleSessionTurns
+from tests.conftest import mock_event_stream
+from tests.substrate_fakes import EchoExecutor, FakeTaskStoreService, fake_controller, within
+
+SESSION_ID = str(uuid4())
+LOOPBACK = "127.0.0.1"
+TOKEN = "person-token-1"
+CARD = a2a_pb2.AgentCard(name="wfo-search", description="Searches the orchestrator.", version="1.0.0")
+RUNTIME = RuntimeSettings(
+    control_plane_url="http://controller:8083", gateway_url="http://gateway:8084", name="wfo", namespace="ns"
+)
+AUTHORIZED = (("authorization", f"Bearer {TOKEN}"),)
+
+
+# --- the stubbed agent turn ----------------------------------------------------------------------------------------
+
+
+@dataclass
+class _Result:
+    """What ``turn._stream`` reads of a run's result: its output and its messages (a real history, for memory)."""
+
+    output: str
+    messages: list[ModelMessage]
+
+    def all_messages(self) -> list[ModelMessage]:
+        return self.messages
+
+    def new_messages(self) -> list[ModelMessage]:
+        return self.messages[-2:]
+
+
+@dataclass
+class StubAgent:
+    """Answers each question with ``Answer to: <question>``; records what each run got, and can hang, fail or pause.
+
+    With ``pause`` the run ends with a form-fill reply that asks something, which the executor sends as an
+    ``input-required`` pause (through :class:`PausingTransport`).
+    """
+
+    hang: asyncio.Event | None = None
+    error: Exception | None = None
+    pause: bool = False
+    calls: list[dict[str, Any]] = field(default_factory=list)
+    started: asyncio.Event = field(default_factory=asyncio.Event)
+
+    @asynccontextmanager
+    async def run_stream_events(self, question: str, **kwargs: Any) -> AsyncIterator[Any]:
+        self.calls.append({"question": question, **kwargs})
+        self.started.set()
+        if self.hang is not None:
+            await self.hang.wait()
+        if self.error is not None:
+            raise self.error
+        if self.pause:
+            kwargs["deps"].state.form_reply = Reply(text="Which subscription?")
+        answer = f"Answer to: {question}"
+        history = [
+            *(kwargs.get("message_history") or []),
+            ModelRequest(parts=[UserPromptPart(question)]),
+            ModelResponse(parts=[TextPart(answer)]),
+        ]
+        yield mock_event_stream(AgentRunResultEvent(result=_Result(answer, history)))  # type: ignore[arg-type]
+
+
+class PausingTransport:
+    """A HITL transport that shows every stop, as an ``input-required`` pause carrying the reply's text."""
+
+    def shows_stops(self, request: RequestContext) -> bool:
+        return True
+
+    def read(self, session: Any, request: RequestContext) -> None:
+        return None
+
+    def pause(self, reply: Reply, session: Any, request: RequestContext) -> dict[str, Any]:
+        return {"urn:test:stop": {"question": reply.text}}
+
+    def words(self, reply: Reply) -> str:
+        return reply.text
+
+
+def _wrapped_no_person_token() -> Exception:
+    """How the MCP client raises the refusal: FastMCP's RuntimeError with the NoPersonTokenError as its cause."""
+    try:
+        raise NoPersonTokenError("no person's token reached the agent; Core is not called as the service")
+    except NoPersonTokenError as refused:
+        wrapped = RuntimeError("Client failed to connect: refused")
+        wrapped.__cause__ = refused
+        return wrapped
+
+
+# --- the file backend, observed --------------------------------------------------------------------------------------
+
+
+@dataclass
+class Faults:
+    """What the recorded persistence does: log each step, fail a commit, or hold after staging.
+
+    Each step is logged with the number of controller calls made by then, which orders it among them.
+    """
+
+    rpc_calls: list[tuple[Any, ...]]
+    log: list[tuple[str, int]] = field(default_factory=list)
+    fail_commit: bool = False
+    hold_after_staging: asyncio.Event | None = None
+    staged: asyncio.Event = field(default_factory=asyncio.Event)
+    rolled_back: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def record(self, step: str) -> None:
+        self.log.append((step, len(self.rpc_calls)))
+
+    def steps(self) -> list[str]:
+        return [step for step, _ in self.log]
+
+
+class RecordedPersistence(FileStatePersistence):
+    def __init__(self, root: Path, conversation: str, run_id: UUID, faults: Faults) -> None:
+        super().__init__(root, conversation, run_id)
+        self.faults = faults
+
+    async def save_turn(self, state: SearchState, base: Any) -> SearchState:
+        saved = await super().save_turn(state, base)
+        self.faults.record("save_turn")
+        self.faults.staged.set()
+        if self.faults.hold_after_staging is not None:
+            await self.faults.hold_after_staging.wait()
+        return saved
+
+    async def commit(self) -> None:
+        self.faults.record("commit")
+        if self.faults.fail_commit:
+            raise OSError("the volume is gone")
+        await super().commit()
+
+    async def rollback(self) -> None:
+        self.faults.record("rollback")
+        await super().rollback()
+        self.faults.rolled_back.set()
+
+
+class RecordedBackend(FileStateBackend):
+    def __init__(self, root: Path, faults: Faults) -> None:
+        super().__init__(root)
+        self.faults = faults
+
+    def open(self, conversation: str, run_id: UUID) -> StatePersistence:
+        return RecordedPersistence(self.root, conversation, run_id, self.faults)
+
+
+def conversations(root: Path) -> Path:
+    return root / "orchestrator-agent" / "conversations"
+
+
+def state_file(root: Path, conversation: str) -> Path:
+    return conversations(root) / f"{conversation_digest(conversation)}.json"
+
+
+def staged_files(root: Path) -> list[Path]:
+    folder = conversations(root)
+    return sorted(folder.glob("*.staged-*")) if folder.exists() else []
+
+
+# --- the runtime ---------------------------------------------------------------------------------------------------
+
+
+@dataclass
+class Served:
+    """A substrate runtime serving one agent executor, and what the test needs to look at it."""
+
+    fake: FakeTaskStoreService
+    store: KAgentTaskStore
+    client: a2a_pb2_grpc.A2AServiceStub
+    faults: Faults
+    data_dir: Path
+
+    async def send(
+        self, text: str, metadata: tuple[tuple[str, str], ...] = AUTHORIZED, context_id: str = ""
+    ) -> a2a_pb2.SendMessageResponse:
+        request = a2a_pb2.SendMessageRequest(
+            message=a2a_pb2.Message(
+                message_id=str(uuid4()), role=a2a_pb2.ROLE_USER, parts=[a2a_pb2.Part(text=text)], context_id=context_id
+            )
+        )
+        response: a2a_pb2.SendMessageResponse = await self.client.SendMessage(request, metadata=metadata, timeout=10.0)
+        return response
+
+    def calls_of(self, task_id: str) -> list[tuple[Any, ...]]:
+        return [call for call in self.fake.calls if len(call) > 1 and call[1] == task_id]
+
+    def created_task_ids(self) -> list[str]:
+        return [call[1] for call in self.fake.calls if call[0] == "CreateTask"]
+
+
+@pytest.fixture
+def data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    path = tmp_path / "data"
+    path.mkdir()
+    monkeypatch.setattr(agent_settings, "SUBSTRATE_DATA_DIR", path)
+    return path
+
+
+@pytest.fixture
+def identity(tmp_path: Path) -> Path:
+    path = tmp_path / "name"
+    path.write_text(f"session-{SESSION_ID}\n")
+    return path
+
+
+def substrate_executor(agent: Any, backend: FileStateBackend, transports: Any = None) -> WFOAgentExecutor:
+    """The executor as ``build_agent_executor`` makes it."""
+    return WFOAgentExecutor(
+        agent,
+        transports,
+        state=backend,
+        turns=SingleSessionTurns(),
+        commit_before_settle=True,
+        token_reader=person_token,
+    )
+
+
+@pytest.fixture
+def serve(data_dir: Path, identity: Path) -> Callable[..., Any]:
+    """Serve ``agent`` as the substrate runtime would; on ``controller`` when given, else on a fresh fake one."""
+
+    @asynccontextmanager
+    async def serving(
+        agent: Any,
+        faults: Faults | None = None,
+        controller: tuple[ControllerClient, FakeTaskStoreService] | None = None,
+        transports: Any = None,
+    ) -> AsyncIterator[Served]:
+        async with nullcontext(controller) if controller is not None else fake_controller() as (client, fake):  # type: ignore[misc]
+            recorded = faults or Faults(rpc_calls=fake.calls)
+            store = KAgentTaskStore(client, identity)
+            handler = SubstrateRequestHandler(
+                agent_executor=substrate_executor(agent, RecordedBackend(data_dir, recorded), transports),
+                task_store=store,
+                agent_card=CARD,
+                extended_agent_card=CARD,
+            )
+            try:
+                runtime = SubstrateRuntime(handler, RUNTIME, address=f"{LOOPBACK}:0", readiness_port=0)
+                async with runtime, grpc.aio.insecure_channel(f"{LOOPBACK}:{runtime.grpc_port}") as channel:
+                    yield Served(fake, store, a2a_pb2_grpc.A2AServiceStub(channel), recorded, data_dir)
+            finally:
+                await handler.aclose()
+                await store.idle.aclose()
+
+    return serving
+
+
+# --- turns over gRPC -------------------------------------------------------------------------------------------------
+
+
+async def test_a_turn_over_grpc_stores_memory_in_the_data_dir_and_settles(serve: Callable[..., Any]) -> None:
+    agent = StubAgent()
+
+    async with serve(agent) as served:
+        response = await served.send("how many products?", context_id="chat-1")
+        task_id = response.task.id
+        await within(served.fake.wait_for_call(lambda call: call[0] == "SettleTask"))
+
+    assert response.task.status.state == a2a_pb2.TASK_STATE_COMPLETED
+    assert response.task.status.message.parts[0].text == "Answer to: how many products?"
+    assert state_file(served.data_dir, "chat-1").exists()
+    assert staged_files(served.data_dir) == []
+    # The memory is committed after the boundary save landed and before the task is settled.
+    calls, requests = served.fake.calls, served.fake.requests
+    [(_, calls_before_the_commit)] = [entry for entry in served.faults.log if entry[0] == "commit"]
+    boundary_at = max(index for index, call in enumerate(calls) if call[:2] == ("UpdateTask", task_id))
+    settle_at = calls.index(("SettleTask", task_id, served.fake.tasks[task_id][1]))
+    assert requests[boundary_at].task.status.state == a2a_pb2.TASK_STATE_COMPLETED
+    assert boundary_at < calls_before_the_commit <= settle_at
+
+
+async def test_a_second_turn_continues_the_first_ones_memory_after_a_simulated_restore(
+    serve: Callable[..., Any],
+) -> None:
+    first, second = StubAgent(), StubAgent()
+
+    async with serve(first) as served:
+        await served.send("list the ports", context_id="chat-1")
+    # A restored Session: a new process, a new executor and backend, the same volume.
+    async with serve(second) as served:
+        response = await served.send("only the active ones", context_id="chat-1")
+
+    assert response.task.status.state == a2a_pb2.TASK_STATE_COMPLETED
+    history = second.calls[0]["message_history"]
+    assert [part.content for message in history for part in message.parts] == [
+        "list the ports",
+        "Answer to: list the ports",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("metadata", "conversation"),
+    [
+        pytest.param((), "ctx-1", id="no-lineage-the-a2a-context"),
+        pytest.param((("x-kagent-parent-context-id", "chat-P"),), "chat-P", id="the-calling-agents-chat"),
+        pytest.param(
+            (("x-kagent-parent-context-id", "chat-P"), ("x-kagent-root-context-id", "chat-R")),
+            "chat-R",
+            id="the-user-facing-chat-wins",
+        ),
+    ],
+)
+async def test_the_conversation_key_still_follows_the_lineage_headers(
+    serve: Callable[..., Any], metadata: tuple[tuple[str, str], ...], conversation: str
+) -> None:
+    async with serve(StubAgent()) as served:
+        await served.send("hi", metadata=AUTHORIZED + metadata, context_id="ctx-1")
+
+    assert [path.name for path in conversations(served.data_dir).iterdir()] == [
+        f"{conversation_digest(conversation)}.json"
+    ]
+
+
+# --- Review Focus 3: a boundary that does not settle leaves the memory as it was ----------------------------------
+
+
+def fail_the_boundary_before_the_rpc(
+    store: KAgentTaskStore, monkeypatch: pytest.MonkeyPatch, boundary: a2a_pb2.TaskState
+) -> None:
+    """Fail the save of the turn's ``boundary`` once, before it reaches the controller."""
+    real = store._save_request
+    failed: list[bool] = []
+
+    async def failing_once(task: a2a_pb2.Task, context: ServerCallContext) -> Any:
+        if task.status.state == boundary and not failed:
+            failed.append(True)
+            raise InternalError("the identity could not be read")
+        return await real(task, context)
+
+    monkeypatch.setattr(store, "_save_request", failing_once)
+
+
+COMPLETED, INPUT_REQUIRED = a2a_pb2.TASK_STATE_COMPLETED, a2a_pb2.TASK_STATE_INPUT_REQUIRED
+WORKING, FAILED = a2a_pb2.TASK_STATE_WORKING, a2a_pb2.TASK_STATE_FAILED
+PERSISTENCE_FAILED = "task persistence failed"
+
+
+@pytest.mark.parametrize(
+    ("failure", "boundary", "stored", "settled", "outcome"),
+    [
+        pytest.param("rpc", COMPLETED, WORKING, False, PERSISTENCE_FAILED, id="the-boundary-UpdateTask-fails"),
+        pytest.param("rpc", INPUT_REQUIRED, WORKING, False, PERSISTENCE_FAILED, id="the-pause-UpdateTask-fails"),
+        pytest.param("hook", COMPLETED, COMPLETED, False, PERSISTENCE_FAILED, id="the-commit-fails-after-it-landed"),
+        # The SDK writes no fallback FAILED over a task it already holds as terminal: the store's error surfaces.
+        pytest.param(
+            "pre-rpc",
+            COMPLETED,
+            WORKING,
+            False,
+            "the identity could not be read",
+            id="the-boundary-fails-before-its-rpc",
+        ),
+        # Over a pause it does: the fallback FAILED lands and settles, and its commit finds nothing staged.
+        pytest.param(
+            "pre-rpc",
+            INPUT_REQUIRED,
+            FAILED,
+            True,
+            "the identity could not be read",
+            id="the-pause-fails-before-its-rpc",
+        ),
+    ],
+)
+async def test_a_failed_boundary_save_leaves_the_memory_as_it_was(
+    serve: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    boundary: a2a_pb2.TaskState,
+    stored: a2a_pb2.TaskState,
+    settled: bool,
+    outcome: str,
+) -> None:
+    agent = StubAgent()
+    async with fake_controller() as controller:
+        faults = Faults(rpc_calls=controller[1].calls)
+        async with serve(agent, faults, controller, transports=[PausingTransport()]) as served:
+            await served.send("list the ports", context_id="chat-1")
+            first_task = served.created_task_ids()[0]
+            remembered = state_file(served.data_dir, "chat-1").read_bytes()
+            updates_before_the_boundary = sum(call[0] == "UpdateTask" for call in served.calls_of(first_task)) - 1
+            agent.pause = boundary == INPUT_REQUIRED
+            match failure:
+                case "rpc":
+                    served.fake.fail("UpdateTask", grpc.StatusCode.ABORTED, after=updates_before_the_boundary)
+                case "hook":
+                    faults.fail_commit = True
+                case "pre-rpc":
+                    fail_the_boundary_before_the_rpc(served.store, monkeypatch, boundary)
+
+            answer: a2a_pb2.SendMessageResponse | grpc.aio.AioRpcError
+            try:
+                answer = await served.send("only the active ones", context_id="chat-1")
+            except grpc.aio.AioRpcError as error:
+                answer = error
+            await within(faults.rolled_back.wait())
+            second_task = served.created_task_ids()[1]
+            if settled:
+                await within(served.fake.wait_for_call(lambda call: call[:2] == ("SettleTask", second_task)))
+            settles = [call for call in served.calls_of(second_task) if call[0] == "SettleTask"]
+
+    assert state_file(served.data_dir, "chat-1").read_bytes() == remembered  # no memory of the failed turn
+    assert staged_files(served.data_dir) == []
+    assert served.fake.tasks[second_task][0].status.state == stored
+    assert len(settles) == settled
+    # The call fails, whatever the SDK then saved.
+    assert isinstance(answer, grpc.aio.AioRpcError)
+    assert (answer.code(), answer.details()) == (grpc.StatusCode.INTERNAL, outcome)
+
+
+# --- Review Focus 5: Core sees the person, or the task fails --------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        pytest.param((), id="no-authorization"),
+        pytest.param((("authorization", "Bearer "),), id="blank-bearer"),
+        pytest.param((("authorization", "Basic abc"),), id="another-scheme"),
+    ],
+)
+async def test_no_person_token_fails_the_task_with_the_clear_message(
+    serve: Callable[..., Any], metadata: tuple[tuple[str, str], ...]
+) -> None:
+    agent = StubAgent()
+
+    async with serve(agent) as served:
+        response = await served.send("how many products?", metadata=metadata, context_id="chat-1")
+
+    assert response.task.status.state == a2a_pb2.TASK_STATE_FAILED
+    assert response.task.status.message.parts[0].text == NO_PERSON_TOKEN_MESSAGE
+    assert agent.calls == []  # the run never started, so Core was never called
+    assert not conversations(served.data_dir).exists()
+
+
+async def test_a_refusal_without_a_person_token_mid_run_fails_the_task_and_keeps_no_memory(
+    serve: Callable[..., Any],
+) -> None:
+    agent = StubAgent(error=_wrapped_no_person_token())
+
+    async with serve(agent) as served:
+        response = await served.send("how many products?", context_id="chat-1")
+
+    assert response.task.status.state == a2a_pb2.TASK_STATE_FAILED
+    assert response.task.status.message.parts[0].text == NO_PERSON_TOKEN_MESSAGE
+    assert "rollback" in served.faults.steps()
+    assert "commit" not in served.faults.steps()
+    assert not state_file(served.data_dir, "chat-1").exists()
+
+
+async def test_the_persons_token_from_the_authorization_header_is_bound_for_the_run(
+    serve: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bound: list[str | None] = []
+    real = mcp_client.bind_outbound_token
+
+    @contextmanager
+    def spy(token: str | None) -> Iterator[None]:
+        bound.append(token)
+        with real(token):
+            yield
+
+    monkeypatch.setattr("orchestrator_agent.turn.bind_outbound_token", spy)
+
+    async with serve(StubAgent()) as served:
+        response = await served.send("how many products?")
+
+    assert response.task.status.state == a2a_pb2.TASK_STATE_COMPLETED
+    assert bound == [TOKEN]
+
+
+# --- cancellation ----------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "when",
+    [
+        pytest.param("during-the-run", id="during-the-run"),
+        pytest.param("after-staging", id="after-the-state-was-staged"),
+    ],
+)
+async def test_cancelling_a_running_turn_leaves_no_committed_state_and_no_staged_file(
+    serve: Callable[..., Any], when: str
+) -> None:
+    release = asyncio.Event()
+    agent = StubAgent(hang=release if when == "during-the-run" else None)
+    async with fake_controller() as controller:
+        faults = Faults(rpc_calls=controller[1].calls, hold_after_staging=release if when == "after-staging" else None)
+        async with serve(agent, faults, controller) as served:
+            sending = asyncio.create_task(served.send("aggregate every port", context_id="chat-1"))
+            await within(agent.started.wait() if when == "during-the-run" else faults.staged.wait())
+            task_id = served.created_task_ids()[0]
+
+            await served.client.CancelTask(a2a_pb2.CancelTaskRequest(id=task_id), timeout=10.0)
+            await within(faults.rolled_back.wait())
+            with suppress(grpc.aio.AioRpcError):
+                await within(sending)
+            release.set()
+
+    assert "commit" not in faults.steps()
+    assert not state_file(served.data_dir, "chat-1").exists()
+    assert staged_files(served.data_dir) == []
+
+
+# --- the executor's seams --------------------------------------------------------------------------------------------
+
+
+def test_standalone_executor_defaults_are_unchanged() -> None:
+    executor = WFOAgentExecutor(MagicMock())
+
+    assert isinstance(executor._state, PostgresStateBackend)
+    assert type(executor._locks) is ConversationLocks
+    assert executor._commit_before_settle is False
+    assert executor._token_reader is None
+
+
+def test_the_standalone_backend_opens_the_persistence_the_adapter_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The standalone tests patch ``adapter.PostgresStatePersistence``; the default backend must build that one."""
+    made = MagicMock()
+    database = MagicMock()
+    monkeypatch.setattr("orchestrator_agent.adapters.a2a.adapter.PostgresStatePersistence", made)
+    monkeypatch.setattr("orchestrator.core.db.db", database)
+    run_id = uuid4()
+
+    persistence = WFOAgentExecutor(MagicMock())._state.open("chat-1", run_id)
+
+    assert persistence is made.return_value
+    made.assert_called_once_with(thread_id="chat-1", run_id=run_id, session=database.session)
+
+
+def _request_context(state: dict[str, Any]) -> RequestContext:
+    message = Message(role=Role.ROLE_USER, parts=[Part(text="hi")], message_id=str(uuid4()))
+    return RequestContext(
+        call_context=ServerCallContext(state=state),
+        request=SendMessageRequest(message=message),
+        task_id="task-1",
+        context_id="ctx-1",
+    )
+
+
+async def _events_of(executor: AgentExecutor, context: RequestContext) -> list[Any]:
+    queue = EventQueueLegacy()
+    await executor.execute(context, queue)
+    events = []
+    with suppress(asyncio.QueueEmpty):
+        while True:
+            events.append(queue.queue.get_nowait())
+    return events
+
+
+@pytest.mark.parametrize(
+    ("state", "announced"),
+    [
+        pytest.param({}, 1, id="standalone-announces-the-new-task"),
+        pytest.param({PERSISTED_KEY: asyncio.Event()}, 0, id="the-settled-wrapper-announced-it-already"),
+    ],
+)
+async def test_a_new_task_is_announced_once(tmp_path: Path, state: dict[str, Any], announced: int) -> None:
+    agent: Any = StubAgent()
+    executor = WFOAgentExecutor(agent, state=FileStateBackend(tmp_path))
+
+    events = await _events_of(executor, _request_context(state))
+
+    assert sum(isinstance(event, Task) for event in events) == announced
+
+
+async def test_the_deferred_commit_leaves_the_turn_staged_with_its_hooks(tmp_path: Path) -> None:
+    agent: Any = StubAgent()
+    executor = WFOAgentExecutor(
+        agent, state=FileStateBackend(tmp_path), turns=SingleSessionTurns(), commit_before_settle=True
+    )
+    context = _request_context({})
+
+    await _events_of(executor, context)
+
+    assert context.call_context is not None
+    hooks = context.call_context.state
+    assert len(staged_files(tmp_path)) == 1 and not state_file(tmp_path, "ctx-1").exists()
+    await hooks[BEFORE_SETTLE_KEY]()
+    assert state_file(tmp_path, "ctx-1").exists() and staged_files(tmp_path) == []
+
+
+async def test_a_commit_after_a_rollback_publishes_nothing(tmp_path: Path) -> None:
+    persistence = FileStateBackend(tmp_path).open("chat-1", uuid4())
+    await persistence.save_turn(SearchState(), None)
+
+    await persistence.rollback()
+    await persistence.commit()
+
+    assert not state_file(tmp_path, "chat-1").exists()
+    assert staged_files(tmp_path) == []
+
+
+async def test_single_session_turns_neither_supersede_nor_gate() -> None:
+    turns = SingleSessionTurns()
+    inside: list[str] = []
+
+    async def take(name: str, entered: asyncio.Event, leave: asyncio.Event) -> None:
+        async with turns.turn("chat", supersede=True, request="same", exclusive=True):
+            async with turns.exclusive("chat"), turns.shared("chat"):
+                inside.append(name)
+                entered.set()
+                await leave.wait()
+
+    leave = asyncio.Event()
+    entered = [asyncio.Event(), asyncio.Event()]
+    tasks = [asyncio.create_task(take(name, event, leave)) for name, event in zip("ab", entered, strict=True)]
+    await within(asyncio.gather(*(event.wait() for event in entered)))
+    leave.set()
+    await within(asyncio.gather(*tasks))
+
+    assert sorted(inside) == ["a", "b"]  # both inside at once, neither cancelled
+    assert len(turns) == 0
+
+
+# --- the task store's hooks around an unsettled boundary (R15, R18) --------------------------------------------------
+
+
+@pytest.fixture
+async def controller() -> AsyncIterator[tuple[ControllerClient, FakeTaskStoreService]]:
+    async with fake_controller() as pair:
+        yield pair
+
+
+def make_task(state: a2a_pb2.TaskState) -> a2a_pb2.Task:
+    return a2a_pb2.Task(id="task-1", context_id="context-1", status=a2a_pb2.TaskStatus(state=state))
+
+
+@dataclass
+class Hooks:
+    calls: list[str] = field(default_factory=list)
+    settle_fails: bool = False
+    unsettled_fails: bool = False
+
+    async def before_settle(self) -> None:
+        self.calls.append("before_settle")
+        if self.settle_fails:
+            raise OSError("commit failed")
+
+    async def on_unsettled(self) -> None:
+        self.calls.append("on_unsettled")
+        if self.unsettled_fails:
+            raise OSError("rollback failed too")
+
+
+async def _store_with_hooks(
+    controller: tuple[ControllerClient, FakeTaskStoreService], identity: Path, hooks: Hooks
+) -> tuple[KAgentTaskStore, ServerCallContext]:
+    store = KAgentTaskStore(controller[0], identity)
+    context = ServerCallContext()
+    await store.save(make_task(a2a_pb2.TASK_STATE_WORKING), context)
+    context.state.update(
+        {NATIVE_SETTLED_KEY: True, BEFORE_SETTLE_KEY: hooks.before_settle, ON_UNSETTLED_KEY: hooks.on_unsettled}
+    )
+    return store, context
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_error", "hook_calls"),
+    [
+        pytest.param("rpc", grpc.aio.AioRpcError, ["on_unsettled"], id="the-boundary-rpc-fails"),
+        pytest.param("pre-rpc", InternalError, ["on_unsettled"], id="the-boundary-fails-before-its-rpc"),
+        pytest.param("hook", InternalError, ["before_settle", "on_unsettled"], id="the-before-settle-hook-raises"),
+    ],
+)
+@pytest.mark.parametrize("unsettled_fails", [False, True], ids=["rollback-works", "rollback-fails-too"])
+async def test_an_unsettled_boundary_runs_the_unsettled_hook_and_never_settles(
+    controller: tuple[ControllerClient, FakeTaskStoreService],
+    identity: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    expected_error: type[Exception],
+    hook_calls: list[str],
+    unsettled_fails: bool,
+) -> None:
+    hooks = Hooks(settle_fails=failure == "hook", unsettled_fails=unsettled_fails)
+    store, context = await _store_with_hooks(controller, identity, hooks)
+    match failure:
+        case "rpc":
+            controller[1].fail("UpdateTask", grpc.StatusCode.ABORTED)
+        case "pre-rpc":
+            monkeypatch.setattr(store, "_session_id", MagicMock(side_effect=InternalError("unexpected runtime actor")))
+
+    with pytest.raises(expected_error) as raised:
+        await store.save(make_task(a2a_pb2.TASK_STATE_COMPLETED), context)
+
+    assert hooks.calls == hook_calls
+    assert [call for call in controller[1].calls if call[0] == "SettleTask"] == []
+    if failure == "hook":
+        assert raised.value.message == "task persistence failed"  # type: ignore[attr-defined]
+        assert isinstance(raised.value.__cause__, OSError) and str(raised.value.__cause__) == "commit failed"
+        assert isinstance(context.state[FAILED_SAVE_KEY], OSError)
+        assert controller[1].tasks["task-1"][0].status.state == a2a_pb2.TASK_STATE_COMPLETED
+    # A later save of the request (the SDK's fallback) does not run the hook again.
+    with suppress(Exception):
+        await store.save(make_task(a2a_pb2.TASK_STATE_FAILED), context)
+    assert hooks.calls.count("on_unsettled") == 1
+
+
+async def test_a_failed_save_of_an_active_state_does_not_run_the_unsettled_hook(
+    controller: tuple[ControllerClient, FakeTaskStoreService], identity: Path
+) -> None:
+    hooks = Hooks()
+    store, context = await _store_with_hooks(controller, identity, hooks)
+    controller[1].fail("UpdateTask", grpc.StatusCode.ABORTED)
+
+    with pytest.raises(grpc.aio.AioRpcError):
+        await store.save(make_task(a2a_pb2.TASK_STATE_WORKING), context)
+
+    assert hooks.calls == []
+
+
+def test_the_persisted_key_is_the_neutral_one() -> None:
+    assert task_store_module.PERSISTED_KEY is PERSISTED_KEY
+
+
+# --- the lifespan's executor builder (R16) ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync-builder", "async-builder"])
+async def test_the_lifespan_takes_a_sync_or_an_async_executor_builder(
+    data_dir: Path, identity: Path, monkeypatch: pytest.MonkeyPatch, asynchronous: bool
+) -> None:
+    from tests.test_substrate_lifespan import provide_bootstrap, runtime_config
+
+    built: list[Any] = []
+
+    def build(_bootstrap: Any) -> AgentExecutor:
+        built.append(EchoExecutor())
+        return built[-1]
+
+    async def build_later(bootstrap: Any) -> AgentExecutor:
+        await asyncio.sleep(0)
+        return build(bootstrap)
+
+    async with fake_controller() as (client, fake):
+        provide_bootstrap(monkeypatch, data_dir, runtime_config(f"http://{client.target}"))
+        fake.fail("ReportIdle", grpc.StatusCode.NOT_FOUND)
+        app = lifespan_module.create_substrate_app(
+            build_later if asynchronous else build,
+            title="t",
+            address=f"{LOOPBACK}:0",
+            readiness_port=0,
+            identity_path=identity,
+        )
+        async with app.router.lifespan_context(app):
+            runtime: SubstrateRuntime = app.state.substrate_runtime
+            async with grpc.aio.insecure_channel(f"{LOOPBACK}:{runtime.grpc_port}") as channel:
+                response = await a2a_pb2_grpc.A2AServiceStub(channel).SendMessage(
+                    a2a_pb2.SendMessageRequest(
+                        message=a2a_pb2.Message(
+                            message_id=str(uuid4()), role=a2a_pb2.ROLE_USER, parts=[a2a_pb2.Part(text="ping")]
+                        )
+                    ),
+                    timeout=10.0,
+                )
+
+    assert len(built) == 1
+    assert response.task.status.message.parts[0].text == "ping"
+
+
+async def test_build_agent_executor_forbids_the_service_token_and_checks_the_contract_as_the_service(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    steps: list[tuple[str, bool, bool]] = []
+
+    def record(step: str, made: Any = None) -> Any:
+        """Note the step with the service-token switch and identity as they are; then ``made``."""
+        steps.append((step, mcp_client._service_token_forbidden, mcp_client._service_identity.get()))
+        return made
+
+    toolset = MagicMock(name="core toolset")
+
+    async def verify(checked: Any) -> None:
+        assert checked is toolset
+        record("verify_tool_contract")
+
+    monkeypatch.setattr(type(agent_settings), "create_model", lambda self: record("create_model", "test"))
+    monkeypatch.setattr(app_module, "build_form_fill_skill", lambda model: record("build_form_fill_skill"))
+    monkeypatch.setattr(app_module, "build_agent", lambda *args, **kwargs: record("build_agent", StubAgent()))
+    monkeypatch.setattr(app_module, "build_core_toolset", lambda: toolset)
+    monkeypatch.setattr(app_module, "verify_tool_contract", verify)
+
+    executor = await app_module.build_agent_executor(MagicMock())
+
+    assert steps == [
+        ("create_model", False, False),
+        ("build_form_fill_skill", False, False),
+        ("build_agent", False, False),
+        ("verify_tool_contract", True, True),
+    ]
+    assert mcp_client._service_identity.get() is False  # the service identity ended with the check
+    assert isinstance(executor, WFOAgentExecutor)
+    assert isinstance(executor._state, FileStateBackend) and executor._state.root == data_dir
+    assert type(executor._locks) is SingleSessionTurns
+    assert executor._commit_before_settle is True
+    assert executor._token_reader is person_token
+
+
+# --- create_app ------------------------------------------------------------------------------------------------------
+
+# The standalone app before substrate mode existed: its own routes, and the API's paths (the adapters' routes are
+# added by its lifespan).
+STANDALONE_ROUTES = {"/docs", "/docs/oauth2-redirect", "/openapi.json", "/redoc"}
+STANDALONE_PATHS = {
+    "/agui/",
+    "/chats/",
+    "/chats/{thread_id}",
+    "/chats/{thread_id}/exports/{query_id}",
+    "/chats/{thread_id}/options/{field}",
+    "/health/",
+}
+
+
+def _route_paths(app: FastAPI) -> set[str]:
+    return {path for route in app.routes if (path := getattr(route, "path", None))}
+
+
+def test_create_app_in_standalone_mode_is_the_same_app(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(agent_settings, "AGENT_MODE", "standalone")
+
+    app = app_module.create_app()
+
+    assert app.title == "WFO Search Agent"
+    assert _route_paths(app) == STANDALONE_ROUTES
+    assert set(app.openapi()["paths"]) == STANDALONE_PATHS
+    middlewares: list[Any] = [middleware.cls for middleware in app.user_middleware]
+    assert middlewares == [AuthMiddleware]
+    assert _route_paths(app_module.app) == STANDALONE_ROUTES  # the module's app is that app
+
+
+def test_create_app_in_substrate_mode_has_only_health(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_database(self: WrappedDatabase, attr: str) -> Any:
+        raise AssertionError(f"creating the substrate app used the database ({attr})")
+
+    monkeypatch.setattr(WrappedDatabase, "__getattr__", no_database)
+    monkeypatch.setattr(agent_settings, "AGENT_MODE", "substrate")
+
+    app = app_module.create_app()
+
+    assert app.title == "WFO Search Agent"
+    assert _route_paths(app) == {"/health"}
+    assert not {"/mcp", "/v1", "/agui", "/agui/"} & _route_paths(app)
+    assert app.user_middleware == []

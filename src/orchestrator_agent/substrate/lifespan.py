@@ -26,7 +26,7 @@ import asyncio
 import os
 import signal
 import tempfile
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import (
     AbstractAsyncContextManager,
     AbstractContextManager,
@@ -67,7 +67,8 @@ BOOTSTRAP_SUBDIRECTORY = Path("kagent", "bootstrap")
 # The runtime strings a session runtime cannot do without; the bootstrap loader leaves a missing one empty.
 REQUIRED_RUNTIME_FIELDS = ("control_plane_url", "name", "namespace")
 
-ExecutorFactory = Callable[[Bootstrap], AgentExecutor]
+# Builds the agent's executor from the bootstrap; it may be a coroutine function (startup checks are awaited).
+ExecutorFactory = Callable[[Bootstrap], AgentExecutor | Awaitable[AgentExecutor]]
 # Makes a callback run on a (second) SIGTERM for as long as the context it returns is entered.
 SigtermRegistrar = Callable[[Callable[[], None]], AbstractContextManager[None]]
 
@@ -134,6 +135,15 @@ async def _load_bootstrap(data_dir: Path) -> Bootstrap:
     return bootstrap
 
 
+async def _build(build_executor: ExecutorFactory, bootstrap: Bootstrap) -> AgentExecutor:
+    """The executor ``build_executor`` makes, awaited when the builder is asynchronous."""
+    match build_executor(bootstrap):
+        case AgentExecutor() as executor:
+            return executor
+        case pending:
+            return await pending
+
+
 def _served_card(bootstrap: Bootstrap) -> a2a_pb2.AgentCard:
     """The bootstrap Agent Card, offered as the extended card too: kagent's gateway asks for that one."""
     card = a2a_pb2.AgentCard()
@@ -176,7 +186,7 @@ def substrate_lifespan(
     identity_path: Path = IDENTITY_PATH,
     on_second_sigterm: SigtermRegistrar | None = None,
 ) -> Callable[[FastAPI], AbstractAsyncContextManager[None]]:
-    """The lifespan serving ``build_executor(bootstrap)`` as a substrate runtime from startup to shutdown.
+    """The lifespan serving ``build_executor(bootstrap)`` (awaited when it is awaitable) as a substrate runtime.
 
     ``address`` and ``readiness_port`` are where the runtime serves gRPC and readiness (by default ``runtime.port``
     on every address, and 8081), ``identity_path`` is the session identity the task store reads, and
@@ -198,7 +208,7 @@ def substrate_lifespan(
                 store.enable_idle_reporting(timeout)
             card = _served_card(bootstrap)
             handler = SubstrateRequestHandler(
-                agent_executor=build_executor(bootstrap),
+                agent_executor=await _build(build_executor, bootstrap),
                 task_store=store,
                 agent_card=card,
                 extended_agent_card=card,

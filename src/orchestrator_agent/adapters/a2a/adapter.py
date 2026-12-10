@@ -40,7 +40,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -75,10 +75,18 @@ from pydantic_ai.messages import ToolReturnPart
 from orchestrator_agent.adapters.a2a.kagent import HITL_EXTENSION_DESCRIPTION, HITL_EXTENSION_URI, KagentHitl
 from orchestrator_agent.adapters.hitl import HumanInTheLoop
 from orchestrator_agent.capabilities.spec import skills_from_specs
+from orchestrator_agent.mcp_client import is_no_person_token
 from orchestrator_agent.offload import off_loop
-from orchestrator_agent.persistence import PostgresStatePersistence, StoredThread
+from orchestrator_agent.persistence import (
+    PostgresStateBackend,
+    PostgresStatePersistence,
+    StateBackend,
+    StatePersistence,
+    StoredThread,
+)
 from orchestrator_agent.scratch import conversation_folder
 from orchestrator_agent.settings import agent_settings
+from orchestrator_agent.settle_hook import BEFORE_SETTLE_KEY, ON_UNSETTLED_KEY, PERSISTED_KEY
 from orchestrator_agent.state import FormInput
 from orchestrator_agent.turn import NO_RESULTS, ConversationLocks, OnArtifact, RunIncompleteError, request_key, run_turn
 
@@ -126,6 +134,14 @@ AGENT_CARD_DESCRIPTION = (
 
 A2A_SKILLS = skills_from_specs()
 
+# How a task ends when the run would have to call Core with no person's token (substrate mode: never the service's).
+NO_PERSON_TOKEN_MESSAGE = "No person's token reached the agent; Core is not called as the service."  # noqa: S105 - a message
+
+
+def _core_database_persistence(**kwargs: Any) -> StatePersistence:
+    """The standalone turn's persistence: ``PostgresStatePersistence`` as this module names it when called."""
+    return PostgresStatePersistence(**kwargs)
+
 
 class WFOAgentExecutor(AgentExecutor):
     """AgentExecutor that drives the capabilities-based agent's event stream.
@@ -140,10 +156,33 @@ class WFOAgentExecutor(AgentExecutor):
     delivered as an ``input-required`` pause on the task, and anything else as completed text.
     """
 
-    def __init__(self, agent: "WFOAgent", transports: Sequence[A2AHitl] | None = None) -> None:
+    def __init__(
+        self,
+        agent: "WFOAgent",
+        transports: Sequence[A2AHitl] | None = None,
+        *,
+        state: StateBackend | None = None,
+        turns: ConversationLocks | None = None,
+        commit_before_settle: bool = False,
+        token_reader: Callable[[RequestContext], str | None] | None = None,
+    ) -> None:
+        """By default the standalone agent's executor; substrate mode passes the rest (see ``app.build_agent_executor``).
+
+        ``state`` is where the conversations' memory lives (default: core's database), ``turns`` which turns of a
+        conversation run together (default: ``ConversationLocks``). With ``commit_before_settle`` a turn's memory is
+        committed by the task store just before it settles the task (``BEFORE_SETTLE_KEY``), and discarded when it
+        cannot (``ON_UNSETTLED_KEY``), instead of right after the run. ``token_reader`` reads the person's token of a
+        request; with one, a request without a token fails before the run. Without one, the token is the message's
+        ``auth_token`` metadata, and a request without it runs as the service.
+        """
         self.agent = agent
         self.transports: Sequence[A2AHitl] = (KagentHitl(),) if transports is None else transports
-        self._locks = ConversationLocks()
+        self._state: StateBackend = (
+            PostgresStateBackend(persistence_factory=_core_database_persistence) if state is None else state
+        )
+        self._locks = ConversationLocks() if turns is None else turns
+        self._commit_before_settle = commit_before_settle
+        self._token_reader = token_reader
         self._running: set[str] = set()  # the tasks whose run is in progress
         self._cancel_requested: set[str] = set()  # of those, the ones the client cancelled (the SDK wrote that)
 
@@ -208,7 +247,7 @@ class WFOAgentExecutor(AgentExecutor):
 
     @asynccontextmanager
     async def _hold(
-        self, conversation: str, persistence: PostgresStatePersistence, *, asks: bool
+        self, conversation: str, persistence: StatePersistence, *, asks: bool
     ) -> AsyncGenerator[StoredThread | None, None]:
         """Hold the conversation as the turn needs it; the stored thread the turn starts from.
 
@@ -232,7 +271,8 @@ class WFOAgentExecutor(AgentExecutor):
         conversation = self._conversation(context)
         updater = TaskUpdater(event_queue, task_id, context_id)
 
-        if context.current_task is None:  # a new task: the SDK expects it announced before its first status
+        # A new task: the SDK expects it announced before its first status (unless substrate mode's wrapper did).
+        if context.current_task is None and not self._announced(context):
             history = [context.message] if context.message is not None else None
             await event_queue.enqueue_event(
                 new_task(task_id, context_id, TaskState.TASK_STATE_SUBMITTED, history=history)
@@ -240,19 +280,23 @@ class WFOAgentExecutor(AgentExecutor):
         await updater.start_work()
 
         user_input = context.get_user_input()
-        auth_token = self._parse_auth_token(context.message)
+        auth_token = (
+            self._parse_auth_token(context.message) if self._token_reader is None else self._token_reader(context)
+        )
+        if self._token_reader is not None and auth_token is None:  # never the service: fail before the run
+            logger.warning("A2A execute: no person's token, the task fails", task_id=task_id)
+            await updater.failed(message=updater.new_agent_message(parts=[new_text_part(NO_PERSON_TOKEN_MESSAGE)]))
+            return
         # The transport of the client that is calling: it asked for native pauses (a form needs them).
         transport = next((t for t in self.transports if t.shows_stops(context)), None)
 
-        from orchestrator.core.db import db
-
+        run_id = uuid.uuid4()
+        # The conversation's memory and open form. A form being filled spans turns: it is what the
+        # skill continues, with the human's response to its stop when this message carries one.
+        persistence = self._state.open(conversation, run_id)
         try:
-            run_id = uuid.uuid4()
             logger.debug("A2A execute: starting", task_id=task_id, user_input=user_input[:100] if user_input else "")
 
-            # The conversation's memory and open form. A form being filled spans turns: it is what the
-            # skill continues, with the human's response to its stop when this message carries one.
-            persistence = PostgresStatePersistence(thread_id=conversation, run_id=run_id, session=db.session)
             async with self._hold(conversation, persistence, asks=bool(request_key(user_input))) as base:
                 prior_state = base.state if base is not None else None
                 session = prior_state.form_fill if prior_state is not None else None
@@ -263,7 +307,7 @@ class WFOAgentExecutor(AgentExecutor):
 
                 state, final_output = await run_turn(
                     self.agent,
-                    db.session,
+                    self._state.run_session,
                     thread=conversation,
                     run_id=run_id,
                     agent_type="a2a",
@@ -286,24 +330,51 @@ class WFOAgentExecutor(AgentExecutor):
                     stop = transport.pause(reply, state.form_fill, context) if transport is not None else None
 
                 await persistence.save_turn(state, base)  # merges what other turns saved since ``base``
-                db.session.commit()
+                await self._commit(context, persistence)
             await self._send(updater, final_output or NO_RESULTS, stop)
 
         except asyncio.CancelledError:
-            db.session.rollback()  # nothing of a cancelled turn is kept
+            await self._discard(context, persistence)  # nothing of a cancelled turn is kept
             raise
         except RunIncompleteError as incomplete:
-            db.session.rollback()
+            await self._discard(context, persistence)
             logger.warning("A2A execute: Task incomplete", task_id=task_id, reason=incomplete.reason)
             await updater.failed(
                 message=updater.new_agent_message(
                     parts=[new_text_part(f"Task failed: {incomplete.reason}, and no results were gathered.")]
                 )
             )
-        except Exception:
-            db.session.rollback()
+        except Exception as error:
+            await self._discard(context, persistence)
+            if is_no_person_token(error):  # Core refused a call without the person's token (substrate mode)
+                logger.warning("A2A execute: no person's token for a call to Core, the task fails", task_id=task_id)
+                await updater.failed(message=updater.new_agent_message(parts=[new_text_part(NO_PERSON_TOKEN_MESSAGE)]))
+                return
             logger.exception("A2A execute: Task failed", task_id=context.task_id)
             await updater.failed(message=updater.new_agent_message(parts=[new_text_part("Task execution failed")]))
+
+    @staticmethod
+    def _announced(context: RequestContext) -> bool:
+        """Whether substrate mode's settled executor announced the task already (and waited for it to be saved)."""
+        return context.call_context is not None and PERSISTED_KEY in context.call_context.state
+
+    async def _commit(self, context: RequestContext, persistence: StatePersistence) -> None:
+        """Commit the saved turn now; or, with ``commit_before_settle``, leave it to the task store's hooks."""
+        if not self._commit_before_settle:
+            await persistence.commit()
+            return
+        if context.call_context is None:
+            raise RuntimeError("a commit before the task settles needs the request's call context")
+        context.call_context.state[BEFORE_SETTLE_KEY] = persistence.commit
+        context.call_context.state[ON_UNSETTLED_KEY] = persistence.rollback
+
+    @staticmethod
+    async def _discard(context: RequestContext, persistence: StatePersistence) -> None:
+        """Forget the turn: roll back what it saved, and leave the task store no commit to make."""
+        if context.call_context is not None:
+            context.call_context.state.pop(BEFORE_SETTLE_KEY, None)
+            context.call_context.state.pop(ON_UNSETTLED_KEY, None)
+        await persistence.rollback()
 
     @staticmethod
     async def _send(updater: TaskUpdater, text: str, stop: dict[str, Any] | None) -> None:
