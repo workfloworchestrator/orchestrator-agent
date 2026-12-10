@@ -12,7 +12,7 @@
 # limitations under the License.
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Protocol, cast
@@ -424,12 +424,19 @@ class PostgresStatePersistence:
 
 
 class PostgresStateBackend:
-    """The conversations' memory in the database of orchestrator-core, through its request-scoped session."""
+    """The conversations' memory in the database of orchestrator-core, through its request-scoped session.
 
-    def open(self, conversation: str, run_id: UUID) -> PostgresStatePersistence:
+    ``persistence_factory`` makes each turn's persistence, called with the keywords ``thread_id``, ``run_id`` and
+    ``session``; by default a :class:`PostgresStatePersistence`.
+    """
+
+    def __init__(self, persistence_factory: Callable[..., StatePersistence] | None = None) -> None:
+        self._persistence_factory: Callable[..., StatePersistence] = persistence_factory or PostgresStatePersistence
+
+    def open(self, conversation: str, run_id: UUID) -> StatePersistence:
         from orchestrator.core.db import db
 
-        return PostgresStatePersistence(thread_id=conversation, run_id=run_id, session=db.session)
+        return self._persistence_factory(thread_id=conversation, run_id=run_id, session=db.session)
 
     @property
     def run_session(self) -> Session:

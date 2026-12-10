@@ -153,4 +153,6 @@ def stub_a2a_persistence(persistence: Any, prior: Any = None) -> Any:
     instance = persistence.return_value
     instance.load_thread = AsyncMock(return_value=stored)
     instance.save_turn = AsyncMock(side_effect=lambda state, base: state)
+    instance.commit = AsyncMock()
+    instance.rollback = AsyncMock()
     return instance

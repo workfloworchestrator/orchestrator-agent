@@ -21,7 +21,9 @@ the ``*_KEY`` request-state entries below:
 - every save is an optimistic ``CreateTask``/``UpdateTask(expected_version)``, with the versions kept per request on
   ``ServerCallContext.state`` (rule 3);
 - a boundary state (completed, canceled, failed, rejected, input-required, auth-required) saved after the native run
-  stopped is settled once that run has unwound, after the run's ``BEFORE_SETTLE_KEY`` hook (rule 4);
+  stopped is settled once that run has unwound, after the run's ``BEFORE_SETTLE_KEY`` hook (rule 4); a boundary that
+  is not settled (its save fails, or that hook raises) runs the run's ``ON_UNSETTLED_KEY`` hook instead, and a raising
+  ``BEFORE_SETTLE_KEY`` hook fails the request as a failed save does;
 - ``UNAVAILABLE`` and ``DEADLINE_EXCEEDED`` are retried, 4 attempts with a 0.1 s doubling back-off, nothing else is;
   a failed save cancels the request's producer and fails every later save of that request (rule 5); so does a failed
   read while a turn waits for its first save, which would otherwise keep that turn, and the session, waiting;
@@ -41,13 +43,14 @@ from typing import Any, TypeVar, cast
 from uuid import UUID
 
 import grpc
+import structlog
 from a2a.server.context import ServerCallContext
 from a2a.server.tasks import TaskStore
 from a2a.types import a2a_pb2
 from a2a.utils.errors import InternalError, InvalidParamsError
 from google.protobuf.message import Message
 
-from orchestrator_agent.settle_hook import BEFORE_SETTLE_KEY, BeforeSettle
+from orchestrator_agent.settle_hook import BEFORE_SETTLE_KEY, ON_UNSETTLED_KEY, PERSISTED_KEY, BeforeSettle, OnUnsettled
 from orchestrator_agent.substrate.controller import ControllerClient
 from orchestrator_agent.substrate.idle import IdleActivity, IdleMonitor
 from orchestrator_agent.substrate.stubs import task_store_pb2
@@ -61,6 +64,7 @@ __all__ = [
     "IDENTITY_PATH",
     "IDLE_ACTIVITY_KEY",
     "NATIVE_SETTLED_KEY",
+    "ON_UNSETTLED_KEY",
     "PERSISTED_KEY",
     "PRODUCER_KEY",
     "RUNTIME_DRAINING_REASON",
@@ -71,8 +75,6 @@ __all__ = [
 # Request-state entries the store shares with the executor and request handler wrapped around it.
 # The task versions this request has read or written, by task id.
 VERSIONS_KEY = "kagent.task_store.versions"
-# An asyncio.Event the store sets once a SUBMITTED/WORKING save landed; native work waits for it (rule 2).
-PERSISTED_KEY = "kagent.task_store.persisted"
 # True once the native run stopped: only then is a boundary save settled.
 NATIVE_SETTLED_KEY = "kagent.task_store.native_settled"
 # The asyncio.Task driving the native run; a failed save cancels it.
@@ -106,6 +108,8 @@ _RETRYABLE_CODES = frozenset({grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADL
 _ATTEMPTS = 4
 _BACKOFF_SECONDS = 0.1
 
+logger = structlog.get_logger(__name__)
+
 _Response = TypeVar("_Response", bound=Message)
 _Sleep = Callable[[float], Awaitable[object]]
 _SaveRequest = task_store_pb2.TaskStoreServiceCreateTaskRequest | task_store_pb2.TaskStoreServiceUpdateTaskRequest
@@ -117,6 +121,17 @@ def _stop_producer(context: ServerCallContext) -> None:
     producer: asyncio.Task[Any] | None = context.state.get(PRODUCER_KEY)
     if producer is not None and producer is not asyncio.current_task():
         producer.cancel()
+
+
+async def _unsettled(context: ServerCallContext) -> None:
+    """Run the request's ``ON_UNSETTLED_KEY`` hook, once; its failure is logged and never hides the save's own."""
+    on_unsettled: OnUnsettled | None = context.state.pop(ON_UNSETTLED_KEY, None)
+    if on_unsettled is None:
+        return
+    try:
+        await on_unsettled()
+    except Exception:
+        logger.exception("the run's work could not be discarded after its boundary failed to settle")
 
 
 def _first_save_pending(context: ServerCallContext) -> bool:
@@ -198,12 +213,17 @@ class KAgentTaskStore(TaskStore):
             # Once a save is uncertain, the SDK must not replace that mutation
             # with a synthetic FAILED update at the same expected version.
             raise InternalError("task persistence failed") from failure
+        # Read before anything is awaited: the SDK mutates its cached task in place.
+        boundary = task.status.state in BOUNDARY_STATES
         try:
             session_id, method, request = await self._save_request(task, context)
         except (Exception, asyncio.CancelledError):
             # Nothing reached the controller, so nothing is uncertain. The native run still stops: it must not
-            # work past a failed save, nor wait forever for a first save that will not land.
+            # work past a failed save, nor wait forever for a first save that will not land. A boundary that is not
+            # saved is not settled: the run's staged work is discarded.
             _stop_producer(context)
+            if boundary:
+                await _unsettled(context)
             raise
         # The state this save persists, from the request's copy of the task.
         state = request.task.status.state
@@ -215,6 +235,8 @@ class KAgentTaskStore(TaskStore):
             # The SDK closes its event queue on a store error but awaits the producer. Stop the native
             # run too: it must not keep issuing tool work after persistence became unavailable or conflicted.
             _stop_producer(context)
+            if state in BOUNDARY_STATES:
+                await _unsettled(context)
             raise
         # Re-read the map: a cancellation drops this request's versions while a save is in flight.
         self._versions(context)[task.id] = result.version
@@ -293,7 +315,14 @@ class KAgentTaskStore(TaskStore):
             await finished.wait()
         before_settle: BeforeSettle | None = context.state.get(BEFORE_SETTLE_KEY)
         if before_settle is not None:
-            await before_settle()
+            try:
+                await before_settle()
+            except Exception as failure:
+                # The boundary landed but is not settled. Fail the request's later saves, so the SDK's fallback FAILED
+                # save cannot overwrite the saved boundary, and surface the failure to the caller.
+                context.state[FAILED_SAVE_KEY] = failure
+                await _unsettled(context)
+                raise InternalError("task persistence failed") from failure
         await self._call(
             self.client.task_store.SettleTask,
             task_store_pb2.TaskStoreServiceSettleTaskRequest(session_id=session_id, task_id=task_id, version=version),
