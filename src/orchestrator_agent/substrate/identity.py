@@ -19,8 +19,9 @@ header (``context.call_context.state["headers"]``), then the message metadata ``
 standalone A2A adapter reads. Which carrier a kagent cluster really sets is settled by the first cluster check; when
 it is, this is the function to change.
 
-A blank token, a scheme other than ``Bearer`` and a missing carrier are all "no token here": the next carrier is
-tried, and then ``None``, so that the caller fails closed.
+A blank token, a value of more than one word, a scheme other than ``Bearer``, a metadata value that is not a string
+and a missing carrier are all "no token here": the next carrier is tried, and then ``None``, so that the caller
+fails closed.
 """
 
 from __future__ import annotations
@@ -34,21 +35,24 @@ from google.protobuf import json_format
 __all__ = ["person_token"]
 
 _SCHEME = "bearer"
+_METADATA_KEYS = ("auth_token", "authToken")
 
 
 def _from_header(context: RequestContext) -> str | None:
     state = context.call_context.state if context.call_context is not None else {}
     headers: Any = state.get("headers")
     value = headers.get("authorization") if isinstance(headers, Mapping) else None
-    scheme, _, token = value.strip().partition(" ") if isinstance(value, str) else ("", "", "")
-    return (token.strip() or None) if scheme.lower() == _SCHEME else None
+    scheme, _, rest = value.strip().partition(" ") if isinstance(value, str) else ("", "", "")
+    token = rest.strip()
+    # One word: "Bearer abc def" is not a token
+    return token if scheme.lower() == _SCHEME and len(token.split()) == 1 else None
 
 
 def _from_metadata(context: RequestContext) -> str | None:
     message = context.message
     metadata = json_format.MessageToDict(message.metadata) if message is not None else {}
-    token = metadata.get("auth_token") or metadata.get("authToken")
-    return (str(token).strip() or None) if token else None
+    candidates = (metadata.get(key) for key in _METADATA_KEYS)
+    return next((token.strip() for token in candidates if isinstance(token, str) and token.strip()), None)
 
 
 def person_token(context: RequestContext) -> str | None:
