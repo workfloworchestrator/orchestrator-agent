@@ -15,15 +15,22 @@
 
 Run as ``uvicorn orchestrator_agent.substrate.gate:app --host 0.0.0.0 --port 8080``. Each message appends to
 ``<SUBSTRATE_DATA_DIR>/gate/log.txt``: the message text, the names (never the values) of the request headers with
-whether ``authorization`` holds a bearer token and the ``x-user-id``, and whether a TCP connection to each
-``host:port`` in ``GATE_PROBE_HOSTS`` (comma-separated) succeeds. The task completes with the log's line count, so a
-restored checkpoint or a fork shows how much of the log it kept. A message ``sleep <seconds>`` holds its turn open
-that long after recording it, so a pod deletion mid-turn and a concurrent send can be tried.
+whether ``authorization`` holds a bearer token, the ``x-user-id``, and the bearer's unverified ``iss``, ``aud`` and
+``azp`` claims, and whether a TCP connection to each ``host:port`` in ``GATE_PROBE_HOSTS`` (comma-separated) succeeds.
+The task completes with the log's line count, so a restored checkpoint or a fork shows how much of the log it kept. A
+message ``sleep <seconds>`` holds its turn open that long after recording it, so a pod deletion mid-turn and a
+concurrent send can be tried.
+
+The claims tell the person's token from a platform credential: a bearer the gateway or router stamps carries kagent's
+issuer, not the person's OIDC provider. Only those three claims are written, each cut to 200 characters; never the
+token, its signature or any other claim. A bearer that is not a readable JWT is logged as ``claims=unreadable``.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import os
 import re
 from collections.abc import Mapping
@@ -44,16 +51,49 @@ logger = structlog.get_logger(__name__)
 PROBE_HOSTS_ENV = "GATE_PROBE_HOSTS"
 PROBE_TIMEOUT_SECONDS = 3.0
 SLEEP_MESSAGE = re.compile(r"sleep (\d+(?:\.\d+)?)")
+BEARER_PREFIX = "Bearer "
+# The only claims of a bearer the gate writes, each cut to CLAIM_LENGTH characters.
+LOGGED_CLAIMS = ("iss", "aud", "azp")
+CLAIM_LENGTH = 200
+UNREADABLE_CLAIMS = "claims=unreadable"
 
 
 def _one_line(text: str) -> str:
     return " ".join(text.splitlines())
 
 
+def _payload(token: str) -> object:
+    """The decoded payload segment of a JWT (``header.payload.signature``); never verified, and raises if unreadable."""
+    match token.split("."):
+        case [_, payload, _]:
+            return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        case _:
+            raise ValueError("not a JWT")
+
+
+def _claims(token: str) -> str:
+    """The issuer, audience and authorized party a bearer names, or ``claims=unreadable``; never the token itself."""
+    try:
+        payload = _payload(token)
+    except (ValueError, RecursionError):  # bad base64, bad JSON, bad UTF-8, or not three segments
+        return UNREADABLE_CLAIMS
+    match payload:
+        case dict():
+            return " ".join(f"{name}={str(payload.get(name, ''))[:CLAIM_LENGTH]!r}" for name in LOGGED_CLAIMS)
+        case _:
+            return UNREADABLE_CLAIMS
+
+
 def _header_line(headers: Mapping[str, str]) -> str:
-    """The header names and what the gate asks about them; no header value but ``x-user-id`` is written."""
-    bearer = headers.get("authorization", "").startswith("Bearer ")
-    return f"headers: {sorted(headers)} bearer={bearer} x-user-id={headers.get('x-user-id', '')!r}"
+    """The header names and what the gate asks about them; no header value but ``x-user-id`` is written.
+
+    Of a bearer token only its ``iss``, ``aud`` and ``azp`` claims are written, so the person's token can be told from
+    a platform credential; the token and its signature never are.
+    """
+    authorization = headers.get("authorization", "")
+    bearer = authorization.startswith(BEARER_PREFIX)
+    line = f"headers: {sorted(headers)} bearer={bearer} x-user-id={headers.get('x-user-id', '')!r}"
+    return f"{line} {_claims(authorization.removeprefix(BEARER_PREFIX).strip())}" if bearer else line
 
 
 async def _probe(target: str) -> str:

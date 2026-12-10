@@ -20,8 +20,9 @@ design (no `/data`, no person-token carrier, the gateway rejects the runtime), s
 
    **Answer:**
 
-3. Which header names reach the runtime, does `authorization` hold a bearer, what is `x-user-id`? (The person-token
-   carrier question.)
+3. Which header names reach the runtime, does `authorization` hold a bearer, what is `x-user-id`? Which issuer (`iss`,
+   with `aud` and `azp`) does that bearer name, and is it the person's OIDC provider rather than kagent's own (a
+   platform credential the gateway or router stamps is not the person's token)? (The person-token carrier question.)
 
    **Answer:**
 
