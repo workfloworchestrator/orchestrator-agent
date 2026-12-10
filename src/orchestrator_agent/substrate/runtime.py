@@ -19,8 +19,9 @@ the dispatch id the task store forwards to the controller (``x-kagent-dispatch-i
 gateway names the caller (``x-user-id``) and the kind of client (``x-kagent-source``) the same way.
 
 :class:`SubstrateRuntime` binds gRPC first and only then opens the readiness port, because the control plane may probe
-it and snapshot the runtime the moment it answers. Signals, draining and idle reporting belong to the process that owns
-the runtime, not to this server.
+it and snapshot the runtime the moment it answers. Each successful probe is a wakeup for the store's idle monitor, unless
+the runtime is given an ``on_ready`` of its own. Signals belong to the process that owns the runtime: on SIGTERM it
+awaits :meth:`SubstrateRuntime.drain_until_suspended`, and cancels that wait on a second SIGTERM.
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ from a2a.types import a2a_pb2, a2a_pb2_grpc
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 
 from orchestrator_agent.substrate.bootstrap import RuntimeSettings
+from orchestrator_agent.substrate.env import drain_timeout_seconds
 from orchestrator_agent.substrate.handler import SubstrateRequestHandler
 
 logger = structlog.get_logger(__name__)
@@ -92,10 +94,6 @@ def max_receive_message_length(max_content_length: int) -> int:
     ``0`` (unset) means unlimited, which gRPC spells ``-1``; a larger limit than gRPC can express is clamped to it.
     """
     return min(max_content_length or UNLIMITED_GRPC_MESSAGE_BYTES, MAX_GRPC_MESSAGE_BYTES)
-
-
-async def _ignore_readiness() -> None:
-    """The ``on_ready`` of a runtime nothing listens to."""
 
 
 class ReadinessListener:
@@ -159,9 +157,10 @@ class SubstrateRuntime:
     """Serve ``handler`` over A2A gRPC, then answer readiness probes, from ``__aenter__`` to ``__aexit__``.
 
     ``grpc_port`` and ``readiness_port`` are the ports actually bound once entered, which is what a port of ``0``
-    resolves to. ``on_ready`` is awaited on every successful readiness probe. Whatever fails while entering leaves
-    nothing running; exiting closes the readiness listener, then reports every service NOT_SERVING, then stops gRPC,
-    and a failure in an earlier step never keeps a later one from running.
+    resolves to. ``on_ready`` is awaited on every successful readiness probe; by default it is the ``on_ready`` of the
+    store's idle monitor, the one the store has at the time of the probe. Whatever fails while entering leaves nothing
+    running; exiting closes the readiness listener, then reports every service NOT_SERVING, then stops gRPC, then the
+    idle monitor's countdown, and a failure in an earlier step never keeps a later one from running.
     """
 
     def __init__(
@@ -177,7 +176,7 @@ class SubstrateRuntime:
         self._handler = handler
         self._runtime = runtime
         self._address = address or f"[::]:{runtime.port}"
-        self._on_ready = on_ready or _ignore_readiness
+        self._on_ready = on_ready or self._wake_idle_monitor
         self._readiness_read_timeout = readiness_read_timeout
         self.grpc_port = 0
         self.readiness_port = readiness_port
@@ -229,10 +228,18 @@ class SubstrateRuntime:
 
     async def _stop_grpc(self) -> None:
         try:
-            await self._health.enter_graceful_shutdown()  # every service name, the empty one included
+            # Every service name, the empty one included; a drain may have done so already, which is harmless.
+            await self._health.enter_graceful_shutdown()
         finally:
-            if self._server is not None:
-                await self._server.stop(grace=STOP_GRACE_SECONDS)
+            try:
+                if self._server is not None:
+                    await self._server.stop(grace=STOP_GRACE_SECONDS)
+            finally:
+                await self._handler.store.idle.aclose()
+
+    async def _wake_idle_monitor(self) -> None:
+        # Resolved per probe: idle reporting may be enabled on the store after this runtime was built.
+        await self._handler.store.idle.on_ready()
 
     def _bind(self, server: grpc.aio.Server) -> int:
         """Bind ``server`` to the address; gRPC reports a failure as a port of 0 or as a ``RuntimeError``."""
@@ -245,7 +252,24 @@ class SubstrateRuntime:
             raise failure
         return port
 
+    async def drain_until_suspended(self) -> None:
+        """Keep serving after SIGTERM until the control plane suspends this session runtime (rule 7).
+
+        Exiting before the suspension would crash the actor and lose its turn. A runtime without a session identity is
+        never suspended, so this returns at once, as it does when the control plane refuses the idle report for good:
+        then nothing will suspend the runtime and the process may exit. Otherwise every health service reports
+        NOT_SERVING, running work drains (see ``KAgentTaskStore.drain``), and this waits for the suspension, which
+        stops the process, until it is cancelled (a second SIGTERM).
+        """
+        store = self._handler.store
+        if not await store.has_session():
+            return
+        await self._health.enter_graceful_shutdown()
+        if not await store.drain(drain_timeout_seconds()):
+            return
+        await asyncio.Event().wait()
+
     async def set_serving(self, serving: bool) -> None:
-        """Report the A2A service SERVING, or NOT_SERVING (a runtime that is draining)."""
+        """Report the A2A service SERVING or NOT_SERVING; a drain reports every service NOT_SERVING instead, for good."""
         status = health_pb2.HealthCheckResponse.SERVING if serving else health_pb2.HealthCheckResponse.NOT_SERVING
         await self._health.set(A2A_SERVICE_NAME, status)
