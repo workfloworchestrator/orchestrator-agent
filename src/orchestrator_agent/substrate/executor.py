@@ -19,8 +19,12 @@ Ported from kagent's ``kagent.core.a2a._task_store._SettledExecutor``. Around th
 - passes the run's events on, but holds back its boundary event (completed, canceled, failed, rejected,
   input-required, auth-required) until the run has stopped, then publishes it; the store settles it once the run has
   unwound (rule 4). An event after the boundary is an error;
-- runs one turn at a time per runtime, under the store's execution lock, which the request handler reads to refuse a
-  send while a turn is going;
+- claims the turn reservation the request handler took when it admitted the send (see
+  :class:`~orchestrator_agent.substrate.task_store.TurnReservation`), and runs one native run at a time per runtime,
+  under the store's execution lock;
+- when a run ends without publishing a boundary (it raised, was cancelled, or never started), drops the turn's
+  commit and runs its discard hook before the run counts as unwound, then releases the turn's reservation, since
+  the store has nothing of that turn left to settle (a cancel's boundary releases it instead);
 - holds an idle activity for the whole execution, so a non-blocking send that returns early does not count the
   runtime idle while its turn goes on, and the turn's settlement reaches the idle monitor;
 - runs each turn's agent run as its own task, so a drain that ran out of time can cancel it; a run the drain aborted
@@ -46,8 +50,11 @@ from orchestrator_agent.substrate.task_store import (
     NATIVE_SETTLED_KEY,
     PERSISTED_KEY,
     PRODUCER_KEY,
+    RESERVATION_KEY,
     VERSIONS_KEY,
     KAgentTaskStore,
+    TurnReservation,
+    discard_unsettled_work,
 )
 
 __all__ = ["RUNTIME_DRAIN_ABORTED_MESSAGE", "SettledExecutor"]
@@ -118,22 +125,36 @@ class SettledExecutor(AgentExecutor):
 
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
         end_activity = self.store.idle.begin()
-        context.call_context.state[IDLE_ACTIVITY_KEY] = end_activity
+        state = context.call_context.state
+        state[IDLE_ACTIVITY_KEY] = end_activity
+        reservation: TurnReservation | None = state.get(RESERVATION_KEY)
+        published = False
         try:
-            # The SDK queues each task's requests; the lock also serialises different tasks sharing this runtime's
-            # native state, including new sends arriving together.
+            if reservation is not None:
+                # The SDK has resolved the task id before it executes a request.
+                await self.store.claim(reservation, cast(str, context.task_id))
+            # The reservation admits one turn at a time; the lock keeps a turn released early (it can commit nothing
+            # more) from overlapping the unwinding of its run.
             async with self.store._execution_lock:
-                await self._execute(context, event_queue)
+                published = await self._execute(context, event_queue)
         finally:
+            # A run that published no boundary leaves the store nothing to settle, so its turn ends here; while a
+            # cancel of the task is under way, that cancel's boundary ends it instead.
+            if reservation is not None and not published and not reservation.cancelling:
+                reservation.release()
             end_activity()
 
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
+        # The cancel's boundary, saved on the cancel's request, releases the turn it ends.
+        if (reservation := self.store.reservation_for(cast(str, context.task_id))) is not None:
+            reservation.cancelling = True
         # Cancellation takes over the SDK's cached writer. Its preflight read can precede a save of the execution still
         # in flight, so read the version at the next serialised save instead of keeping that earlier read.
         context.call_context.state.pop(VERSIONS_KEY, None)
         await self._run(self.executor.cancel, context, event_queue, cancelable=False)
 
-    async def _execute(self, context: RequestContext, events: EventQueue) -> None:
+    async def _execute(self, context: RequestContext, events: EventQueue) -> bool:
+        """Persist the turn, then run it; whether it published a boundary for the store to settle."""
         # The SDK has resolved the task id before it executes a request.
         task_id = cast(str, context.task_id)
         finished = asyncio.Event()
@@ -143,15 +164,22 @@ class SettledExecutor(AgentExecutor):
         state[PERSISTED_KEY] = persisted
         state[NATIVE_SETTLED_KEY] = False
         state[PRODUCER_KEY] = asyncio.current_task()
+        published = False
         try:
             # Native side effects wait for the turn's first save, so a snapshot or lifecycle transaction of the
             # session sees the active work.
             await events.enqueue_event(self._initial_event(context))
             await persisted.wait()
-            await self._run(self.executor.execute, context, events, cancelable=True)
+            published = await self._run(self.executor.execute, context, events, cancelable=True)
         finally:
-            finished.set()
-            del self.store._executions[task_id]
+            try:
+                if not published:
+                    # Nothing will settle this turn: nothing of it may be committed later either.
+                    await discard_unsettled_work(context.call_context)
+            finally:
+                finished.set()
+                del self.store._executions[task_id]
+        return published
 
     @staticmethod
     def _initial_event(context: RequestContext) -> _Boundary:
@@ -176,8 +204,11 @@ class SettledExecutor(AgentExecutor):
 
     async def _run(
         self, operation: _Operation, context: RequestContext, events: EventQueue, *, cancelable: bool
-    ) -> None:
-        """Run a native operation, then publish its boundary, or the drain's failure for a run the drain aborted."""
+    ) -> bool:
+        """Run a native operation, then publish its boundary, or the drain's failure for a run the drain aborted.
+
+        Returns whether a boundary was published.
+        """
         state = context.call_context.state
         state[NATIVE_SETTLED_KEY] = False
         state[PRODUCER_KEY] = asyncio.current_task()
@@ -191,8 +222,10 @@ class SettledExecutor(AgentExecutor):
         # tells the user to send again, replaces it.
         aborted = cancelable and self.store.aborted and not queue.reached
         boundary = _drain_aborted_event(context) if aborted else queue.boundary
-        if boundary is not None:
-            await events.enqueue_event(boundary)
+        if boundary is None:
+            return False
+        await events.enqueue_event(boundary)
+        return True
 
     async def _run_cancelable(self, agent_run: Coroutine[Any, Any, None]) -> None:
         """Run the turn's agent run as its own task, so the drain can cancel just that run."""

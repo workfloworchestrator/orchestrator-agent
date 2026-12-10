@@ -32,6 +32,7 @@ from orchestrator_agent.substrate.task_store import (
     BEFORE_SETTLE_KEY,
     BOUNDARY_STATES,
     NATIVE_SETTLED_KEY,
+    ON_UNSETTLED_KEY,
     PERSISTED_KEY,
     RUNTIME_DRAINING_REASON,
     KAgentTaskStore,
@@ -576,3 +577,283 @@ async def test_a_failed_read_before_the_first_save_stops_the_run_and_frees_the_s
     assert result.status.state == a2a_pb2.TASK_STATE_COMPLETED
     assert len(executor.contexts) == 1
     assert list(fake.tasks) == [result.id]
+
+
+# --- the session's turn reservation (R21): admitted atomically, held until the turn is settled ------------------------
+
+
+async def completes(context: RequestContext, events: EventQueue) -> None:
+    await events.enqueue_event(status(context, a2a_pb2.TASK_STATE_COMPLETED))
+
+
+async def admitted_again(serve: Callable[[AgentExecutor], SubstrateRequestHandler]) -> None:
+    """A new send is admitted, runs and completes: the session is free."""
+    result = await within(send_unary(serve(ScriptedExecutor(completes)), send_request("next")))
+    assert result.status.state == a2a_pb2.TASK_STATE_COMPLETED
+
+
+@pytest.mark.parametrize("send", SEND_METHODS)
+async def test_two_sends_issued_together_admit_exactly_one(
+    serve: Callable[[AgentExecutor], SubstrateRequestHandler],
+    fake: FakeTaskStoreService,
+    send: Callable[[SubstrateRequestHandler, a2a_pb2.SendMessageRequest], Awaitable[Any]],
+) -> None:
+    executor = ScriptedExecutor(completes)
+    handler = serve(executor)
+
+    first: Any
+    second: Any
+    first, second = await within(
+        asyncio.gather(
+            send_unary(handler, send_request("first")), send(handler, send_request("second")), return_exceptions=True
+        )
+    )
+
+    assert first.status.state == a2a_pb2.TASK_STATE_COMPLETED
+    assert isinstance(second, UnsupportedOperationError) and second.message == "session already has active work"
+    assert len(executor.contexts) == 1
+    assert list(fake.tasks) == [first.id]
+
+
+async def test_a_send_that_returns_early_holds_the_session_until_its_turn_is_settled(
+    serve: Callable[[AgentExecutor], SubstrateRequestHandler], store: KAgentTaskStore, fake: FakeTaskStoreService
+) -> None:
+    settle = fake.hold("SettleTask")
+    handler = serve(ScriptedExecutor(completes))
+    early = send_request("first")
+    early.configuration.return_immediately = True
+
+    returned = await within(send_unary(handler, early))
+    await within(fake.wait_for_call(lambda call: call[0] == "SettleTask"))
+    inactive = asyncio.create_task(store.idle.wait_inactive())
+    await yield_to_the_loop()
+
+    assert returned.status.state == a2a_pb2.TASK_STATE_SUBMITTED
+    with pytest.raises(UnsupportedOperationError, match="session already has active work"):
+        await within(send_unary(handler, send_request("second")))
+    assert not inactive.done()  # the turn being settled still counts as work: a drain waits for it
+
+    settle.set()
+    await within(inactive)
+    await admitted_again(serve)
+
+
+def fail_the_boundary_rpc(fake: FakeTaskStoreService, store: KAgentTaskStore, monkeypatch: Any) -> None:
+    fake.fail("UpdateTask", grpc.StatusCode.INTERNAL)
+
+
+def fail_the_boundary_before_its_rpc(fake: FakeTaskStoreService, store: KAgentTaskStore, monkeypatch: Any) -> None:
+    real = store._save_request
+    failed: list[bool] = []
+
+    async def failing(task: a2a_pb2.Task, context: ServerCallContext) -> Any:
+        if task.status.state == a2a_pb2.TASK_STATE_COMPLETED and not failed:
+            failed.append(True)
+            raise InternalError("the identity could not be read")
+        return await real(task, context)
+
+    monkeypatch.setattr(store, "_save_request", failing)
+
+
+def fail_the_settle(fake: FakeTaskStoreService, store: KAgentTaskStore, monkeypatch: Any) -> None:
+    fake.fail("SettleTask", grpc.StatusCode.INTERNAL)
+
+
+@pytest.mark.parametrize(
+    ("inject", "commit_fails"),
+    [
+        pytest.param(fail_the_boundary_rpc, False, id="the-boundary-UpdateTask-fails"),
+        pytest.param(fail_the_boundary_before_its_rpc, False, id="the-boundary-fails-before-its-rpc"),
+        pytest.param(lambda *_: None, True, id="the-commit-hook-raises"),
+        pytest.param(fail_the_settle, False, id="SettleTask-fails"),
+    ],
+)
+async def test_a_boundary_that_cannot_be_settled_frees_the_session(
+    serve: Callable[[AgentExecutor], SubstrateRequestHandler],
+    store: KAgentTaskStore,
+    fake: FakeTaskStoreService,
+    monkeypatch: pytest.MonkeyPatch,
+    inject: Callable[[FakeTaskStoreService, KAgentTaskStore, Any], None],
+    commit_fails: bool,
+) -> None:
+    async def commit() -> None:
+        raise OSError("the volume is gone")
+
+    async def script(context: RequestContext, events: EventQueue) -> None:
+        if commit_fails:
+            context.call_context.state[BEFORE_SETTLE_KEY] = commit
+        await completes(context, events)
+
+    inject(fake, store, monkeypatch)
+
+    with pytest.raises(Exception):  # noqa: B017 - each failure surfaces its own way; the session is the point here
+        await within(send_unary(serve(ScriptedExecutor(script)), send_request("lost")))
+
+    await admitted_again(serve)
+
+
+@pytest.mark.parametrize(
+    ("error", "settled"),
+    [
+        pytest.param(None, False, id="returns-saying-nothing"),
+        # The SDK then saves a FAILED of its own, which settles: it must not commit the run's work.
+        pytest.param(RuntimeError("the agent broke"), True, id="raises"),
+    ],
+)
+async def test_a_run_that_ends_without_a_boundary_commits_nothing_and_frees_the_session(
+    serve: Callable[[AgentExecutor], SubstrateRequestHandler],
+    fake: FakeTaskStoreService,
+    error: Exception | None,
+    settled: bool,
+) -> None:
+    hooks: list[str] = []
+
+    async def commit() -> None:
+        hooks.append("commit")
+
+    async def discard() -> None:
+        hooks.append("discard")
+
+    async def no_boundary(context: RequestContext, events: EventQueue) -> None:
+        context.call_context.state.update({BEFORE_SETTLE_KEY: commit, ON_UNSETTLED_KEY: discard})
+        if error is not None:
+            raise error
+
+    with suppress(Exception):
+        await within(send_unary(serve(ScriptedExecutor(no_boundary)), send_request("silent")))
+    if settled:
+        await within(fake.wait_for_call(lambda call: call[0] == "SettleTask"))
+
+    assert hooks == ["discard"]
+    assert ("SettleTask" in call_names(fake)) is settled
+    await admitted_again(serve)
+
+
+async def test_a_cancelled_turn_holds_the_session_until_its_cancel_is_settled(
+    serve: Callable[[AgentExecutor], SubstrateRequestHandler], fake: FakeTaskStoreService
+) -> None:
+    async def runs_until_cancelled(context: RequestContext, events: EventQueue) -> None:
+        await events.enqueue_event(status(context, a2a_pb2.TASK_STATE_WORKING))
+        await asyncio.Event().wait()
+
+    executor = ScriptedExecutor(runs_until_cancelled)
+    handler = serve(executor)
+    sending = asyncio.create_task(send_unary(handler, send_request()))
+    await within(executor.started.wait())
+    settle = fake.hold("SettleTask")
+
+    cancelling = asyncio.create_task(
+        handler.on_cancel_task(a2a_pb2.CancelTaskRequest(id=executor.task_id), ServerCallContext())
+    )
+    await within(executor.stopped.wait())
+    await within(fake.wait_for_call(lambda call: call[0] == "SettleTask"))
+    with pytest.raises(UnsupportedOperationError, match="session already has active work"):
+        await within(send_unary(handler, send_request("too early")))
+
+    settle.set()
+    cancelled = await within(cancelling)
+    with suppress(asyncio.CancelledError):
+        await within(sending)
+
+    assert cancelled.status.state == a2a_pb2.TASK_STATE_CANCELED
+    await admitted_again(serve)
+
+
+@pytest.mark.parametrize(
+    ("send", "fail"),
+    [
+        pytest.param(
+            lambda handler: send_unary(handler, send_request("follow-up", task_id="no-such-task")),
+            lambda fake: None,
+            id="a-follow-up-of-an-unknown-task",
+        ),
+        pytest.param(
+            lambda handler: send_unary(handler, send_request("new")),
+            lambda fake: fake.fail("GetTask", grpc.StatusCode.INTERNAL),
+            id="the-sdk-cannot-read-the-new-task",
+        ),
+        pytest.param(
+            lambda handler: send_streaming(handler, send_request("follow-up", task_id="no-such-task")),
+            lambda fake: None,
+            id="a-streamed-follow-up-of-an-unknown-task",
+        ),
+    ],
+)
+async def test_a_request_that_fails_before_its_run_started_frees_the_session(
+    serve: Callable[[AgentExecutor], SubstrateRequestHandler],
+    fake: FakeTaskStoreService,
+    send: Callable[[SubstrateRequestHandler], Awaitable[Any]],
+    fail: Callable[[FakeTaskStoreService], None],
+) -> None:
+    executor = ScriptedExecutor(completes)
+    fail(fake)
+
+    with pytest.raises(Exception):  # noqa: B017 - the SDK's own error; the session is the point here
+        await within(send(serve(executor)))
+
+    assert executor.contexts == []
+    await admitted_again(serve)
+
+
+async def test_closing_the_handler_releases_the_sessions_turn(
+    serve: Callable[[AgentExecutor], SubstrateRequestHandler], store: KAgentTaskStore
+) -> None:
+    handler = serve(ScriptedExecutor(completes))
+    reservation = store.reserve()
+    assert reservation is not None and store.reserve() is None
+
+    await handler.aclose()
+
+    assert not reservation.held
+    assert store.reserve() is not None
+
+
+async def test_a_run_whose_client_left_before_it_began_waits_for_the_session(
+    serve: Callable[[AgentExecutor], SubstrateRequestHandler],
+    store: KAgentTaskStore,
+    fake: FakeTaskStoreService,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reads: list[Any] = []
+    producer_reading, claiming, claimed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    claim = store.claim
+
+    async def watched_claim(reservation: Any, task_id: str) -> None:
+        claiming.set()
+        await claim(reservation, task_id)
+        claimed.set()
+
+    monkeypatch.setattr(store, "claim", watched_claim)
+
+    def the_producers_read(request: Any) -> bool:
+        reads.append(request)
+        if len(reads) == 2:  # ActiveTask.start reads first, then the producer, just before it executes
+            producer_reading.set()
+        return len(reads) == 2
+
+    read = fake.hold("GetTask", the_producers_read)
+    executor = ScriptedExecutor(completes)
+    stream = serve(executor).on_message_send_stream(send_request("left"), ServerCallContext())
+    first_event = asyncio.create_task(anext(stream))
+    await within(producer_reading.wait())
+    # The client is gone (a unary send cannot leave: the SDK swallows its cancellation and waits for the task). The
+    # handler lets the unclaimed turn go, but the SDK still runs the request it queued.
+    first_event.cancel()
+    with suppress(asyncio.CancelledError, StopAsyncIteration):
+        await first_event
+    other = store.reserve()
+    assert other is not None
+
+    read.set()
+    await within(claiming.wait())
+    await yield_to_the_loop()
+    assert not claimed.is_set()  # the run waits for the turn that holds the session
+    assert executor.contexts == []
+
+    other.release()
+    await within(claimed.wait())
+    await within(fake.wait_for_call(lambda call: call[0] == "SettleTask"))
+    await within(store.idle.wait_inactive())
+
+    assert len(executor.contexts) == 1
+    assert store.reserve() is not None

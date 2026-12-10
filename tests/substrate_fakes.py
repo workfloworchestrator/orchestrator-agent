@@ -116,8 +116,8 @@ class FakeTaskStoreService(task_store_pb2_grpc.TaskStoreServiceServicer):
     ``("GetTask", task_id)``, ``("CreateTask", task_id)``, ``("UpdateTask", task_id, expected_version)``,
     ``("ListTasks",)``, ``("SettleTask", task_id, version)`` and ``("ReportIdle",)``. ``requests`` and ``metadata``
     hold each call's request message and its ``authorization`` metadata, in the same order. ``wait_for_call`` lets a
-    test wait, without sleeping, until a matching call has arrived; ``hold`` keeps an RPC's calls in flight, recorded
-    but unanswered, until the event it returns is set.
+    test wait, without sleeping, until a matching call has arrived; ``hold`` keeps an RPC's calls (or those whose
+    request ``when`` matches) in flight, recorded but unanswered, until the event it returns is set.
 
     Not modelled: kagent's idempotent retries (a repeated ``CreateTask`` payload, or a repeated
     ``UpdateTask(expected_version)``, answering with the version the first attempt committed), and ``SettleTask`` does
@@ -131,16 +131,17 @@ class FakeTaskStoreService(task_store_pb2_grpc.TaskStoreServiceServicer):
         self.metadata: list[tuple[tuple[str, str], ...]] = []
         # Per RPC, what each next call gets: a status code to reject it with, or None to serve it.
         self._failures: defaultdict[str, deque[grpc.StatusCode | None]] = defaultdict(deque)
-        self._held: dict[str, asyncio.Event] = {}
+        self._held: dict[str, tuple[asyncio.Event, Callable[[Any], bool]]] = {}
         self._arrived = asyncio.Condition()
 
     def fail(self, rpc: str, code: grpc.StatusCode, times: int = 1, *, after: int = 0) -> None:
         """Serve the next ``after`` calls of ``rpc``, then reject the ``times`` calls after them with ``code``."""
         self._failures[rpc].extend([None] * after + [code] * times)
 
-    def hold(self, rpc: str) -> asyncio.Event:
-        """Keep each call of ``rpc`` from now on unanswered until the returned event is set."""
-        release = self._held[rpc] = asyncio.Event()
+    def hold(self, rpc: str, when: Callable[[Any], bool] = lambda _request: True) -> asyncio.Event:
+        """Keep later calls of ``rpc`` whose request ``when`` matches (default: all) unanswered until the event is set."""
+        release = asyncio.Event()
+        self._held[rpc] = (release, when)
         return release
 
     async def wait_for_call(self, matches: Callable[[tuple[Any, ...]], bool]) -> None:
@@ -156,8 +157,8 @@ class FakeTaskStoreService(task_store_pb2_grpc.TaskStoreServiceServicer):
         )
         async with self._arrived:
             self._arrived.notify_all()
-        if release := self._held.get(call[0]):
-            await release.wait()
+        if (held := self._held.get(call[0])) and held[1](request):
+            await held[0].wait()
         failures = self._failures[call[0]]
         if code := failures.popleft() if failures else None:
             await context.abort(code, f"scripted {call[0]} failure")
