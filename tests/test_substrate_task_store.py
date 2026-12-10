@@ -23,16 +23,21 @@ from a2a.server.context import ServerCallContext
 from a2a.types import a2a_pb2
 from a2a.utils.errors import InternalError, InvalidParamsError
 
+from orchestrator_agent.substrate import controller as controller_module
 from orchestrator_agent.substrate.controller import ControllerClient, target_from_url
+from orchestrator_agent.substrate.stubs import task_store_pb2, task_store_pb2_grpc
 from orchestrator_agent.substrate.task_store import (
     AUTHORIZATION_METADATA,
     BEFORE_SETTLE_KEY,
     DISPATCH_HEADER,
+    FAILED_SAVE_KEY,
     NATIVE_SETTLED_KEY,
+    PERSISTED_KEY,
     PRODUCER_KEY,
+    VERSIONS_KEY,
     KAgentTaskStore,
 )
-from tests.substrate_fakes import FakeTaskStoreService, fake_controller
+from tests.substrate_fakes import FakeTaskStoreService, fake_controller, within
 
 SESSION_ID = str(uuid4())
 TASK_ID = "task-1"
@@ -74,6 +79,12 @@ def store(
         sleeps.append(delay)
 
     return KAgentTaskStore(controller[0], identity, sleep=record_sleep)
+
+
+async def updated_to(context: ServerCallContext, version: int) -> None:
+    """Return once the request's save of the task has landed at ``version``."""
+    while context.state.get(VERSIONS_KEY, {}).get(TASK_ID) != version:
+        await asyncio.sleep(0.001)
 
 
 async def test_first_save_creates_then_updates_with_the_returned_version(
@@ -184,6 +195,7 @@ async def test_transient_codes_retry_four_times(
     [
         pytest.param({DISPATCH_HEADER: DISPATCH_ID}, DISPATCH_ID, id="present"),
         pytest.param({}, "", id="absent"),
+        pytest.param({DISPATCH_HEADER: ""}, "", id="empty-is-absent"),
     ],
 )
 async def test_dispatch_id_is_forwarded_on_the_first_save(
@@ -268,7 +280,7 @@ async def test_a_boundary_settle_waits_for_the_run_to_unwind(
     context.state[NATIVE_SETTLED_KEY] = True
     context.state[BEFORE_SETTLE_KEY] = before_settle
     save = asyncio.create_task(store.save(make_task(a2a_pb2.TASK_STATE_CANCELED), context))
-    await asyncio.sleep(0.2)
+    await within(updated_to(context, 2))
 
     assert not save.done()
     assert ("before_settle",) not in fake.calls
@@ -296,6 +308,7 @@ async def test_settle_is_skipped_when_the_boundary_save_fails(
         await store.save(make_task(a2a_pb2.TASK_STATE_COMPLETED), context)
     assert hook_calls == []
     assert fake.calls[first:] == [("UpdateTask", TASK_ID, 1)]
+    assert fake.tasks[TASK_ID][1] == 1
 
 
 async def test_delete_is_refused(store: KAgentTaskStore, fake: FakeTaskStoreService) -> None:
@@ -323,7 +336,10 @@ def test_the_controller_url_is_a_scheme_and_an_authority(url: str, expected: tup
 
 
 def test_the_settle_hook_module_imports_without_grpc() -> None:
-    script = "import sys; sys.modules['grpc'] = None; import orchestrator_agent.settle_hook"
+    script = (
+        "import sys; sys.modules['grpc'] = None; import orchestrator_agent.settle_hook; "
+        "assert 'orchestrator_agent.substrate' not in sys.modules"
+    )
     env = {**os.environ, "DATABASE_URI": "postgresql://test:test@localhost:5432/test"}
 
     # The command is this interpreter and a constant script.
@@ -332,3 +348,120 @@ def test_the_settle_hook_module_imports_without_grpc() -> None:
     )
 
     assert result.returncode == 0, result.stderr
+
+
+async def test_the_saved_task_is_the_task_as_it_was_passed(store: KAgentTaskStore, fake: FakeTaskStoreService) -> None:
+    context = ServerCallContext()
+    await store.get(TASK_ID, context)
+    task = make_task(a2a_pb2.TASK_STATE_SUBMITTED)
+    session_id = store._session_id
+
+    async def session_id_while_the_sdk_moves_on() -> str:
+        # The SDK mutates its cached task in place while a save awaits.
+        task.status.state = a2a_pb2.TASK_STATE_COMPLETED
+        return await session_id()
+
+    store._session_id = session_id_while_the_sdk_moves_on  # type: ignore[method-assign]
+    await store.save(task, context)
+
+    [create] = [request for call, request in zip(fake.calls, fake.requests, strict=True) if call[0] == "CreateTask"]
+    assert create.task.status.state == a2a_pb2.TASK_STATE_SUBMITTED
+    assert create.session_id == SESSION_ID
+
+
+@pytest.mark.parametrize(
+    ("state", "fails", "persisted"),
+    [
+        pytest.param(a2a_pb2.TASK_STATE_SUBMITTED, False, True, id="submitted"),
+        pytest.param(a2a_pb2.TASK_STATE_WORKING, False, True, id="working"),
+        pytest.param(a2a_pb2.TASK_STATE_COMPLETED, False, False, id="boundary"),
+        pytest.param(a2a_pb2.TASK_STATE_SUBMITTED, True, False, id="failed-save"),
+    ],
+)
+async def test_the_first_save_is_signalled_only_once_an_active_state_landed(
+    store: KAgentTaskStore, fake: FakeTaskStoreService, state: a2a_pb2.TaskState, fails: bool, persisted: bool
+) -> None:
+    signal = asyncio.Event()
+    context = ServerCallContext(state={PERSISTED_KEY: signal})
+    if fails:
+        fake.fail("CreateTask", grpc.StatusCode.ABORTED)
+
+    with suppress(grpc.aio.AioRpcError):
+        await store.save(make_task(state), context)
+
+    assert signal.is_set() is persisted
+
+
+async def test_a_save_cancelled_in_flight_counts_as_failed(store: KAgentTaskStore, fake: FakeTaskStoreService) -> None:
+    context = ServerCallContext()
+    release = fake.hold("CreateTask")
+    saving = asyncio.create_task(store.save(make_task(), context))
+    await within(fake.wait_for_call(lambda call: call[0] == "CreateTask"))
+
+    saving.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await within(saving)
+    release.set()
+
+    # It may have committed: every later save of the request fails without calling the controller.
+    assert isinstance(context.state[FAILED_SAVE_KEY], asyncio.CancelledError)
+    calls = list(fake.calls)
+    with pytest.raises(InternalError, match="task persistence failed"):
+        await store.save(make_task(a2a_pb2.TASK_STATE_FAILED), context)
+    assert fake.calls == calls
+
+
+async def test_a_failed_save_by_the_producer_itself_does_not_cancel_it(
+    store: KAgentTaskStore, fake: FakeTaskStoreService
+) -> None:
+    context = ServerCallContext()
+    await store.save(make_task(a2a_pb2.TASK_STATE_SUBMITTED), context)
+    fake.fail("UpdateTask", grpc.StatusCode.ABORTED)
+
+    async def produce() -> str:
+        context.state[PRODUCER_KEY] = asyncio.current_task()
+        with suppress(grpc.aio.AioRpcError):
+            await store.save(make_task(a2a_pb2.TASK_STATE_WORKING), context)
+        # A cancellation the save requested of this very task would be delivered here.
+        await asyncio.sleep(0)
+        return "survived"
+
+    assert await within(asyncio.create_task(produce())) == "survived"
+    assert isinstance(context.state[FAILED_SAVE_KEY], grpc.aio.AioRpcError)
+
+
+async def test_closing_the_client_leaves_an_injected_channel_open(
+    controller: tuple[ControllerClient, FakeTaskStoreService],
+) -> None:
+    target = controller[0].target
+    async with grpc.aio.insecure_channel(target) as channel:
+        client = ControllerClient(f"http://{target}", channel=channel)
+        await client.aclose()
+
+        stub = task_store_pb2_grpc.TaskStoreServiceStub(channel)  # type: ignore[no-untyped-call]
+        await stub.ReportIdle(task_store_pb2.TaskStoreServiceReportIdleRequest(session_id=SESSION_ID), timeout=5.0)
+
+    assert controller[1].calls == [("ReportIdle",)]
+
+
+@pytest.mark.parametrize(
+    ("roots", "expected"),
+    [
+        pytest.param(b"-----BEGIN CERTIFICATE-----\n", b"-----BEGIN CERTIFICATE-----\n", id="ssl-cert-file"),
+        pytest.param(None, None, id="bundled-roots"),
+    ],
+)
+def test_tls_trusts_ssl_cert_file_when_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, roots: bytes | None, expected: bytes | None
+) -> None:
+    seen: list[bytes | None] = []
+    monkeypatch.setattr(grpc, "ssl_channel_credentials", lambda root_certificates=None: seen.append(root_certificates))
+    if roots is None:
+        monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    else:
+        (tmp_path / "ca.pem").write_bytes(roots)
+        monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "ca.pem"))
+
+    controller_module._tls_credentials()
+
+    assert seen == [expected]

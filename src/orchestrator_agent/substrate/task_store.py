@@ -198,18 +198,22 @@ class KAgentTaskStore(TaskStore):
         if task.id not in versions:
             await self.get(task.id, context)
         version = versions[task.id]
-        session_id = await self._session_id()
-        dispatch_id = context.state.get("headers", {}).get(DISPATCH_HEADER)
-        # Building the request copies the task: the SDK mutates its cached protobuf task in place.
+        # An empty header is no dispatch id: the controller rejects one that is not a uuid.
+        dispatch_id = context.state.get("headers", {}).get(DISPATCH_HEADER) or None
+        # Build the request, which copies the task, before awaiting anything: the SDK mutates its cached protobuf
+        # task in place meanwhile.
+        method: Callable[..., Awaitable[_SaveResponse]]
+        request: _SaveRequest
         if version == 0:
-            create = task_store_pb2.TaskStoreServiceCreateTaskRequest(
-                session_id=session_id, task=task, dispatch_id=dispatch_id
+            method = self.client.task_store.CreateTask
+            request = task_store_pb2.TaskStoreServiceCreateTaskRequest(task=task, dispatch_id=dispatch_id)
+        else:
+            method = self.client.task_store.UpdateTask
+            request = task_store_pb2.TaskStoreServiceUpdateTaskRequest(
+                task=task, expected_version=version, dispatch_id=dispatch_id
             )
-            return session_id, self.client.task_store.CreateTask, create
-        update = task_store_pb2.TaskStoreServiceUpdateTaskRequest(
-            session_id=session_id, task=task, expected_version=version, dispatch_id=dispatch_id
-        )
-        return session_id, self.client.task_store.UpdateTask, update
+        request.session_id = await self._session_id()
+        return request.session_id, method, request
 
     async def get(self, task_id: str, context: ServerCallContext) -> a2a_pb2.Task | None:
         try:

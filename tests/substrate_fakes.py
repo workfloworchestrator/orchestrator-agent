@@ -4,21 +4,91 @@
 port and yields a real :class:`ControllerClient` connected to it, so the tests exercise the wire, the metadata and the
 status codes exactly as the store sees them in a pod. ``fake_bootstrap()`` does the same for a
 :class:`FakeBootstrapService` and yields the URL of its server, which is what a bootstrap descriptor carries.
+
+It also holds the helpers the substrate tests share: bounded waits, and a scripted native executor.
 """
 
 from __future__ import annotations
 
 import asyncio
 from collections import defaultdict, deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, TypeVar
+from uuid import uuid4
 
 import grpc
+from a2a.server.agent_execution import AgentExecutor, RequestContext
+from a2a.server.events import EventQueue
 from a2a.types import a2a_pb2
 
 from orchestrator_agent.substrate.controller import ControllerClient
 from orchestrator_agent.substrate.stubs import bootstrap_pb2, bootstrap_pb2_grpc, task_store_pb2, task_store_pb2_grpc
+
+# Bounds every wait, so a regression fails the test instead of hanging it.
+TIMEOUT = 5.0
+
+Script = Callable[[RequestContext, EventQueue], Awaitable[None]]
+_T = TypeVar("_T")
+
+
+async def within(awaitable: Awaitable[_T]) -> _T:
+    return await asyncio.wait_for(awaitable, TIMEOUT)
+
+
+async def yield_to_the_loop(times: int = 20) -> None:
+    """Let every ready task run a few steps; never relied on for ordering, only to give a regression its chance."""
+    for _ in range(times):
+        await asyncio.sleep(0)
+
+
+def status(context: RequestContext, state: a2a_pb2.TaskState) -> a2a_pb2.TaskStatusUpdateEvent:
+    return a2a_pb2.TaskStatusUpdateEvent(
+        task_id=context.task_id, context_id=context.context_id, status=a2a_pb2.TaskStatus(state=state)
+    )
+
+
+def send_request(text: str = "hello", task_id: str = "") -> a2a_pb2.SendMessageRequest:
+    return a2a_pb2.SendMessageRequest(
+        message=a2a_pb2.Message(
+            message_id=str(uuid4()), role=a2a_pb2.ROLE_USER, parts=[a2a_pb2.Part(text=text)], task_id=task_id
+        )
+    )
+
+
+class ScriptedExecutor(AgentExecutor):
+    """Runs ``script`` as the native run, and records how each run started and ended.
+
+    ``cancel`` publishes CANCELED, as an executor that owns its task's terminal state does.
+    """
+
+    def __init__(self, script: Script) -> None:
+        self.script = script
+        self.contexts: list[RequestContext] = []
+        self.started = asyncio.Event()
+        self.stopped = asyncio.Event()
+        self.cancelled = False
+
+    @property
+    def task_id(self) -> str:
+        """The task id of the first run, which the SDK resolved before executing it."""
+        task_id = self.contexts[0].task_id
+        assert task_id
+        return task_id
+
+    async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
+        self.contexts.append(context)
+        self.started.set()
+        try:
+            await self.script(context, event_queue)
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+        finally:
+            self.stopped.set()
+
+    async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
+        await event_queue.enqueue_event(status(context, a2a_pb2.TASK_STATE_CANCELED))
 
 
 class FakeTaskStoreService(task_store_pb2_grpc.TaskStoreServiceServicer):
@@ -28,7 +98,8 @@ class FakeTaskStoreService(task_store_pb2_grpc.TaskStoreServiceServicer):
     ``("GetTask", task_id)``, ``("CreateTask", task_id)``, ``("UpdateTask", task_id, expected_version)``,
     ``("ListTasks",)``, ``("SettleTask", task_id, version)`` and ``("ReportIdle",)``. ``requests`` and ``metadata``
     hold each call's request message and its ``authorization`` metadata, in the same order. ``wait_for_call`` lets a
-    test wait, without sleeping, until a matching call has arrived.
+    test wait, without sleeping, until a matching call has arrived; ``hold`` keeps an RPC's calls in flight, recorded
+    but unanswered, until the event it returns is set.
 
     Not modelled: kagent's idempotent retries (a repeated ``CreateTask`` payload, or a repeated
     ``UpdateTask(expected_version)``, answering with the version the first attempt committed), and ``SettleTask`` does
@@ -42,11 +113,17 @@ class FakeTaskStoreService(task_store_pb2_grpc.TaskStoreServiceServicer):
         self.metadata: list[tuple[tuple[str, str], ...]] = []
         # Per RPC, what each next call gets: a status code to reject it with, or None to serve it.
         self._failures: defaultdict[str, deque[grpc.StatusCode | None]] = defaultdict(deque)
+        self._held: dict[str, asyncio.Event] = {}
         self._arrived = asyncio.Condition()
 
     def fail(self, rpc: str, code: grpc.StatusCode, times: int = 1, *, after: int = 0) -> None:
         """Serve the next ``after`` calls of ``rpc``, then reject the ``times`` calls after them with ``code``."""
         self._failures[rpc].extend([None] * after + [code] * times)
+
+    def hold(self, rpc: str) -> asyncio.Event:
+        """Keep each call of ``rpc`` from now on unanswered until the returned event is set."""
+        release = self._held[rpc] = asyncio.Event()
+        return release
 
     async def wait_for_call(self, matches: Callable[[tuple[Any, ...]], bool]) -> None:
         """Return once a recorded call ``matches``, including one recorded before this was awaited."""
@@ -61,6 +138,8 @@ class FakeTaskStoreService(task_store_pb2_grpc.TaskStoreServiceServicer):
         )
         async with self._arrived:
             self._arrived.notify_all()
+        if release := self._held.get(call[0]):
+            await release.wait()
         failures = self._failures[call[0]]
         if code := failures.popleft() if failures else None:
             await context.abort(code, f"scripted {call[0]} failure")

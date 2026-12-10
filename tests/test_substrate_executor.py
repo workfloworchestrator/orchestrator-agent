@@ -14,7 +14,7 @@ import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 from uuid import uuid4
 
 import grpc
@@ -36,7 +36,15 @@ from orchestrator_agent.substrate.task_store import (
     RUNTIME_DRAINING_REASON,
     KAgentTaskStore,
 )
-from tests.substrate_fakes import FakeTaskStoreService, fake_controller
+from tests.substrate_fakes import (
+    FakeTaskStoreService,
+    ScriptedExecutor,
+    fake_controller,
+    send_request,
+    status,
+    within,
+    yield_to_the_loop,
+)
 
 SESSION_ID = str(uuid4())
 CARD = a2a_pb2.AgentCard(
@@ -45,35 +53,6 @@ CARD = a2a_pb2.AgentCard(
     version="1.0.0",
     capabilities=a2a_pb2.AgentCapabilities(streaming=True),
 )
-# Bounds every wait, so a regression fails the test instead of hanging it.
-TIMEOUT = 5.0
-
-Script = Callable[[RequestContext, EventQueue], Awaitable[None]]
-_T = TypeVar("_T")
-
-
-async def within(awaitable: Awaitable[_T]) -> _T:
-    return await asyncio.wait_for(awaitable, TIMEOUT)
-
-
-async def yield_to_the_loop(times: int = 20) -> None:
-    """Let every ready task run a few steps; never relied on for ordering, only to give a regression its chance."""
-    for _ in range(times):
-        await asyncio.sleep(0)
-
-
-def status(context: RequestContext, state: a2a_pb2.TaskState) -> a2a_pb2.TaskStatusUpdateEvent:
-    return a2a_pb2.TaskStatusUpdateEvent(
-        task_id=context.task_id, context_id=context.context_id, status=a2a_pb2.TaskStatus(state=state)
-    )
-
-
-def send_request(text: str = "hello", task_id: str = "") -> a2a_pb2.SendMessageRequest:
-    return a2a_pb2.SendMessageRequest(
-        message=a2a_pb2.Message(
-            message_id=str(uuid4()), role=a2a_pb2.ROLE_USER, parts=[a2a_pb2.Part(text=text)], task_id=task_id
-        )
-    )
 
 
 def call_names(fake: FakeTaskStoreService) -> list[str]:
@@ -91,41 +70,6 @@ def saves(fake: FakeTaskStoreService) -> list[tuple[int, a2a_pb2.TaskState]]:
 
 def saved_states(fake: FakeTaskStoreService) -> list[a2a_pb2.TaskState]:
     return [state for _, state in saves(fake)]
-
-
-class ScriptedExecutor(AgentExecutor):
-    """Runs ``script`` as the native run, and records how each run started and ended.
-
-    ``cancel`` publishes CANCELED, as an executor that owns its task's terminal state does.
-    """
-
-    def __init__(self, script: Script) -> None:
-        self.script = script
-        self.contexts: list[RequestContext] = []
-        self.started = asyncio.Event()
-        self.stopped = asyncio.Event()
-        self.cancelled = False
-
-    @property
-    def task_id(self) -> str:
-        """The task id of the first run, which the SDK resolved before executing it."""
-        task_id = self.contexts[0].task_id
-        assert task_id
-        return task_id
-
-    async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
-        self.contexts.append(context)
-        self.started.set()
-        try:
-            await self.script(context, event_queue)
-        except asyncio.CancelledError:
-            self.cancelled = True
-            raise
-        finally:
-            self.stopped.set()
-
-    async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
-        await event_queue.enqueue_event(status(context, a2a_pb2.TASK_STATE_CANCELED))
 
 
 @pytest.fixture
