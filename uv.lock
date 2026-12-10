@@ -2290,6 +2290,8 @@ otel = [
 ]
 substrate = [
     { name = "a2a-sdk", extra = ["grpc"] },
+    { name = "grpcio" },
+    { name = "protobuf" },
 ]
 
 [package.dev-dependencies]
@@ -2318,6 +2320,7 @@ requires-dist = [
     { name = "a2a-sdk", extras = ["grpc"], marker = "extra == 'substrate'", specifier = ">=1.1.5,<2" },
     { name = "a2a-sdk", extras = ["http-server"], specifier = ">=1.1.5,<2" },
     { name = "ag-ui-protocol", specifier = ">=1.0.0,<2" },
+    { name = "grpcio", marker = "extra == 'substrate'", specifier = ">=1.86,<2" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "langfuse", marker = "extra == 'langfuse'", specifier = ">=3.0.0" },
     { name = "mcp", specifier = ">=1.28.1,<2" },
@@ -2325,6 +2328,7 @@ requires-dist = [
     { name = "opentelemetry-exporter-otlp-proto-http", marker = "extra == 'otel'", specifier = ">=1.30" },
     { name = "opentelemetry-sdk", marker = "extra == 'otel'", specifier = ">=1.30" },
     { name = "orchestrator-core", specifier = ">=5.7.0a3" },
+    { name = "protobuf", marker = "extra == 'substrate'", specifier = ">=7.35.1,<8" },
     { name = "pydantic-ai-slim", extras = ["mcp"], specifier = ">=2.60,<3" },
     { name = "pydantic-forms", specifier = ">=2.10.0" },
     { name = "pyyaml", specifier = ">=6.0" },
