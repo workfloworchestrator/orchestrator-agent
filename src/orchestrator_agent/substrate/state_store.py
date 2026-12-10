@@ -42,9 +42,10 @@ from typing import Any
 from uuid import UUID
 
 import structlog
+from pydantic import ValidationError
 
 from orchestrator_agent.offload import off_loop
-from orchestrator_agent.persistence import StatePersistence, StoredThread, read_state, snapshot_data
+from orchestrator_agent.persistence import StatePersistence, StoredThread, snapshot_data
 from orchestrator_agent.state import SearchState
 
 __all__ = ["AGENT_TYPE", "FileStateBackend", "FileStatePersistence"]
@@ -54,6 +55,8 @@ logger = structlog.get_logger(__name__)
 # The route that wrote the state, as a thread the A2A adapter saved (the only route of substrate mode).
 AGENT_TYPE = "a2a"
 _STAGED = ".staged-"
+_PRIVATE_DIRECTORY = 0o700
+_PRIVATE_FILE = 0o600
 
 
 def conversation_digest(conversation: str) -> str:
@@ -72,10 +75,32 @@ def _read_document(raw: bytes) -> dict[str, Any]:
     except (ValueError, RecursionError) as error:  # not JSON, not UTF-8, or nested past what the parser takes
         raise _UnreadableError(f"not valid JSON ({type(error).__name__})") from error
     match document:
-        case {"state": dict(), "sequence": int(), "agent_type": str(), "updated_at": str()}:
+        case {"state": dict(), "sequence": int(sequence), "agent_type": str(), "updated_at": str()} if (
+            type(sequence) is int and sequence >= 0  # a bool is an int to the match, and not a count
+        ):
             return document
         case _:
             raise _UnreadableError("not the shape of a stored state")
+
+
+def _validated(data: dict[str, Any]) -> SearchState:
+    """The stored state as the model reads it today.
+
+    Tolerant as ``persistence.read_state`` is: the search cache (``query``) is let go when it is what no longer reads.
+    A state that still fails raises with the names of the fields and the kinds of error, never what the fields held
+    (a pydantic error message embeds the input).
+    """
+    try:
+        return SearchState.model_validate(data)
+    except ValidationError:
+        pass
+    try:
+        return SearchState.model_validate({key: value for key, value in data.items() if key != "query"})
+    except ValidationError as error:
+        problems = sorted(
+            {f"{(entry['loc'] or ('state',))[0]}: {entry['type']}" for entry in error.errors(include_input=False)}
+        )
+        raise _UnreadableError(f"the state no longer validates ({'; '.join(problems)})") from None
 
 
 def _updated_at(document: dict[str, Any]) -> datetime:
@@ -84,6 +109,15 @@ def _updated_at(document: dict[str, Any]) -> datetime:
     except ValueError as error:
         raise _UnreadableError("updated_at is not a timestamp") from error
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def _make_private(directory: Path) -> None:
+    """Create the directory for the runtime alone (it holds conversations); one that exists is left as it is."""
+    try:
+        directory.mkdir(mode=_PRIVATE_DIRECTORY)
+    except FileExistsError:
+        return
+    directory.chmod(_PRIVATE_DIRECTORY)  # the umask may have taken bits off; the mode is the one asked for
 
 
 def _fsync_directory(directory: Path) -> None:
@@ -127,7 +161,7 @@ class FileStatePersistence:
 
     async def save_turn(self, state: SearchState, base: StoredThread | None) -> SearchState:
         """Stage the turn's state, next to the target and synced; visible to no one until ``commit``."""
-        document = snapshot_data(state, self._sequence) | {
+        document = await off_loop(snapshot_data, state, self._sequence) | {
             "agent_type": AGENT_TYPE,
             "updated_at": datetime.now(UTC).isoformat(),
         }
@@ -165,9 +199,7 @@ class FileStatePersistence:
 
     def _thread(self, raw: bytes) -> tuple[StoredThread, int]:
         document = _read_document(raw)
-        state = read_state(document, self._digest)
-        if state is None:
-            raise _UnreadableError("the state no longer validates")
+        state = _validated(document["state"])
         thread = StoredThread(
             thread_id=self.conversation,
             agent_type=document["agent_type"],
@@ -181,10 +213,12 @@ class FileStatePersistence:
         return list(self._folder.glob(f"{self._digest}{_STAGED}*"))
 
     def _stage(self, document: dict[str, Any]) -> None:
-        self._folder.mkdir(parents=True, exist_ok=True)
+        _make_private(self._folder.parent)
+        _make_private(self._folder)
         for leftover in self._stale():  # one active turn per session: whatever is staged is a crash's leftover
             leftover.unlink(missing_ok=True)
-        with self._staged.open("wb") as staged:
+        descriptor = os.open(self._staged, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, _PRIVATE_FILE)
+        with os.fdopen(descriptor, "wb") as staged:
             staged.write(json.dumps(document).encode("utf-8"))
             staged.flush()
             os.fsync(staged.fileno())
