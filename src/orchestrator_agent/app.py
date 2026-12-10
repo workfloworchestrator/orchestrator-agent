@@ -11,17 +11,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Standalone FastAPI app for the WFO search agent."""
+"""The FastAPI app of the WFO search agent: the standalone app, or in substrate mode a kagent session runtime.
+
+``AGENT_MODE`` chooses (see :func:`create_app`). Substrate mode's code is imported only when it is chosen.
+"""
 
 from contextlib import AsyncExitStack, asynccontextmanager
 from functools import partial
-from typing import AsyncGenerator
+from typing import TYPE_CHECKING, AsyncGenerator
 
 import structlog
+from a2a.server.agent_execution import AgentExecutor
 from fastapi import FastAPI
 from orchestrator.core.db import init_database
 
 from orchestrator_agent.adapters import A2AAdapter, ChatCompletionsAdapter, MCPApp
+from orchestrator_agent.adapters.a2a.adapter import WFOAgentExecutor
 from orchestrator_agent.adapters.ag_ui.contract import openapi_with_the_agui_contract
 from orchestrator_agent.agent import build_agent
 from orchestrator_agent.api.api import api_router
@@ -29,14 +34,27 @@ from orchestrator_agent.form_fill import build_form_fill_skill
 from orchestrator_agent.form_fill.widgets import CoreApi
 from orchestrator_agent.logs import configure_logging
 from orchestrator_agent.loop_watchdog import LoopWatchdog
-from orchestrator_agent.mcp_client import build_core_toolset, verify_tool_contract
+from orchestrator_agent.mcp_client import (
+    build_core_toolset,
+    forbid_service_token_for_runs,
+    service_identity,
+    verify_tool_contract,
+)
 from orchestrator_agent.observability import configure_langfuse, configure_otel, shutdown_langfuse, shutdown_otel
 from orchestrator_agent.security import AuthMiddleware, create_auth_manager
 from orchestrator_agent.settings import agent_settings
+from orchestrator_agent.turn import SingleSessionTurns
+
+if TYPE_CHECKING:
+    from orchestrator_agent.substrate.bootstrap import Bootstrap
 
 # Before anything logs: an exception's frame locals (tool results, message histories) are never rendered.
 configure_logging()
 logger = structlog.get_logger(__name__)
+
+# The top-level modules the `substrate` extra installs; substrate mode cannot start without them.
+SUBSTRATE_EXTRA_MODULES = frozenset({"grpc", "grpc_health"})
+MISSING_SUBSTRATE_EXTRA = "AGENT_MODE=substrate needs the 'substrate' extra (the -substrate image)"
 
 
 @asynccontextmanager
@@ -111,8 +129,55 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("Agent adapters stopped")
 
 
-app = FastAPI(title="WFO Search Agent", lifespan=lifespan)
-app.include_router(api_router)
-# The document names what travels inside AG-UI messages too, so a client types itself from /openapi.json alone.
-app.openapi = partial(openapi_with_the_agui_contract, app)  # type: ignore[method-assign]
-app.add_middleware(AuthMiddleware, auth_manager=create_auth_manager())
+async def build_agent_executor(bootstrap: "Bootstrap") -> AgentExecutor:
+    """The agent as a substrate runtime's executor: memory on ``SUBSTRATE_DATA_DIR``, Core called as the person.
+
+    The model, the form-fill skill and the agent are built as the standalone ``lifespan`` builds them. From here on a
+    call to Core without a person's token is refused; only the startup check of the tool contract runs as the service,
+    and nothing else runs inside that identity (a task started there would keep it).
+    """
+    from orchestrator_agent.substrate.identity import person_token
+    from orchestrator_agent.substrate.state_store import FileStateBackend
+
+    model = agent_settings.create_model()
+    form_fill = build_form_fill_skill(model)
+    agent = build_agent(model, form_fill=form_fill, model_settings=agent_settings.create_model_settings())
+    forbid_service_token_for_runs()
+    core_toolset = build_core_toolset()
+    with service_identity():
+        await verify_tool_contract(core_toolset)
+    logger.info("Substrate agent built", agent_model=agent_settings.AGENT_MODEL, revision=bootstrap.revision)
+    return WFOAgentExecutor(
+        agent,
+        state=FileStateBackend(agent_settings.SUBSTRATE_DATA_DIR),
+        turns=SingleSessionTurns(),
+        commit_before_settle=True,
+        token_reader=person_token,
+    )
+
+
+def create_app() -> FastAPI:
+    """The standalone app, unless ``AGENT_MODE`` is ``substrate``: then a session runtime serving only ``/health``.
+
+    The substrate app neither initialises the database nor adds ``AuthMiddleware`` (access is the platform's boundary).
+    """
+    if agent_settings.AGENT_MODE == "standalone":
+        app = FastAPI(title="WFO Search Agent", lifespan=lifespan)
+        app.include_router(api_router)
+        # The document names what travels inside AG-UI messages too, so a client types itself from /openapi.json alone.
+        app.openapi = partial(openapi_with_the_agui_contract, app)  # type: ignore[method-assign]
+        app.add_middleware(AuthMiddleware, auth_manager=create_auth_manager())
+        return app
+
+    try:
+        from orchestrator_agent.substrate.lifespan import create_substrate_app
+    except ModuleNotFoundError as missing:
+        # The default image has no gRPC: name what is missing rather than the module that happened to need it first.
+        if (missing.name or "").partition(".")[0] not in SUBSTRATE_EXTRA_MODULES:
+            raise
+        raise RuntimeError(MISSING_SUBSTRATE_EXTRA) from missing
+
+    return create_substrate_app(build_agent_executor, title="WFO Search Agent")
+
+
+app = create_app()

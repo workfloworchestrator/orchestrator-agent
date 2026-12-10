@@ -1,0 +1,77 @@
+# A kagent Harness that runs the WFO search agent as a BYO runtime ("substrate mode").
+#
+# Field names come from kagent's Harness CRD (helm/kagent-crds/templates/api.kagent.dev_harnesses.yaml) and
+# go/api/v1alpha3/harness_types.go in kagent-dev/kagent, read at commit 573be1043ee0db91bebc4924dc61111bdacea507.
+# kagent is alpha: check them against the release you run.
+#
+# Before applying: replace every REPLACE_WITH_* / REGISTRY/IMAGE placeholder. The CI job summary of the `substrate`
+# image variant prints this file with the pushed image's digest already filled in; the other placeholders stay yours.
+# The image must be the `-substrate` variant (built with `--extra substrate`) and pinned by digest: the CRD accepts
+# only `^[^[:space:]@]+@sha256:[a-f0-9]{64}$`.
+#
+# NOT KNOWN YET (to be settled on a real kagent 1.0 cluster, see docs/guides/kagent-harness-cluster-run.md):
+#
+#  1. Credentials. `env` takes literal values only, so no API key can be set here, and none is. kagent injects
+#     credentials from the ModelConfig / RemoteMCPServer secrets at egress (the guest sees the placeholder
+#     `kagent-credential-injected`). Whether a BYO Actor gets that for its LLM endpoint, and which ModelConfig the
+#     Agent must reference for it, is unconfirmed. Until it is, the agent has no LLM key.
+#  2. The person's token. Core is called as the person who asked, never as the service: without a token every Core
+#     call fails with "No person's token reached the agent; Core is not called as the service." The agent reads it
+#     from the `Authorization: Bearer` header of the request the gateway makes, then from the message metadata
+#     (`auth_token` / `authToken`). Which of them kagent really fills is unconfirmed.
+#  3. Egress. The Actor is sandboxed. It needs to reach Core's MCP server and API (WFO_CORE_MCP_URL,
+#     WFO_CORE_API_URL) and the LLM endpoint, and nothing else: PostgreSQL is NOT used in substrate mode, so
+#     DATABASE_URI is left unset (do not set it to an empty string). How egress is allowed is a kagent policy outside
+#     this file, and whether it is open for a BYO Actor is unconfirmed.
+#  4. State. The agent keeps its conversation memory under /data (SUBSTRATE_DATA_DIR) so that checkpoints and forks
+#     carry it. Whether /data is mounted for a BYO workload, and snapshotted with the Actor, is unconfirmed; the agent
+#     refuses to start when /data is missing or not writable.
+apiVersion: api.kagent.dev/v1alpha3
+kind: Harness
+metadata:
+  name: orchestrator-agent
+  namespace: kagent
+spec:
+  # The runtime variant: a BYO image that implements kagent's private A2A contract.
+  byo: {}
+  workload:
+    # The CI summary replaces exactly this value. Applying it unchanged is rejected by the CRD.
+    image: REGISTRY/IMAGE@sha256:REPLACE_WITH_DIGEST
+    # Identical to the CMD of the Dockerfile (a test keeps them equal).
+    command: ["uvicorn", "orchestrator_agent.app:app", "--host", "0.0.0.0", "--port", "8080"]
+  # Literal, non-secret values only. Never put a key, token, secret or password here.
+  env:
+    # Switches substrate mode on. Never detected, always explicit.
+    - name: AGENT_MODE
+      value: substrate
+    # Where Core's MCP server is reachable from the Actor, and Core's REST API when it is not on the same origin.
+    - name: WFO_CORE_MCP_URL
+      value: http://REPLACE_WITH_CORE_HOST:8080/mcp
+    # - name: WFO_CORE_API_URL
+    #   value: http://REPLACE_WITH_CORE_HOST:8080
+    # The language model, in provider:model format. How its key reaches the Actor is open (item 1 above).
+    - name: AGENT_MODEL
+      value: openai:gpt-4o
+    # - name: AGENT_API_BASE
+    #   value: https://REPLACE_WITH_LLM_HOST/v1
+    # - name: AGENT_MODEL_SETTINGS
+    #   value: '{"temperature": 0.2}'
+    # - name: AGENT_DOMAIN_CONTEXT
+    #   value: Circuit codes look like IS#### and map to the imsCircuitId field.
+    # Turns off the client-credentials service token, so no client secret is needed. Runs always use the person's
+    # token, whatever this says. The one call made without a person, the startup check of Core's tool list, then goes
+    # out without an Authorization header; startup fails if Core rejects a tokenless tool listing (unconfirmed which
+    # it does). This choice is the owner's to veto.
+    - name: OAUTH2_OUTBOUND_ACTIVE
+      value: "false"
+    # SUBSTRATE_DATA_DIR defaults to /data. Set it only when the persistent volume is mounted elsewhere.
+    # - name: SUBSTRATE_DATA_DIR
+    #   value: /data
+    # KAGENT_BOOTSTRAP_JSON, KAGENT_IDLE_TIMEOUT and KAGENT_DRAIN_TIMEOUT are set by kagent itself, not here.
+  substrate:
+    workerPoolRef:
+      # An existing WorkerPool in this namespace (kagent's own examples use `kagent-default`).
+      name: REPLACE_WITH_WORKER_POOL
+    snapshotPolicy:
+      # Where Substrate stores snapshots, for example s3://<bucket>/kagent/
+      location: REPLACE_WITH_SNAPSHOT_LOCATION

@@ -12,7 +12,7 @@ See [Run the agent with your Orchestrator Core](../getting-started.md) for setup
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `DATABASE_URI` | *(required)* | PostgreSQL connection URI for the WFO database. Prefer the explicit `postgresql+psycopg://` scheme. A bare `postgresql://` also selects psycopg with the SQLAlchemy 2.1 version locked on `main` |
+| `DATABASE_URI` | *(required in standalone mode)* | PostgreSQL connection URI for the WFO database. Unset in [substrate mode](#substrate-mode), which does not use PostgreSQL. Prefer the explicit `postgresql+psycopg://` scheme. A bare `postgresql://` also selects psycopg with the SQLAlchemy 2.1 version locked on `main` |
 | `WFO_CORE_MCP_URL` | `http://localhost:8080/mcp` | URL of the Orchestrator Core MCP server that serves the domain tools the agent calls |
 | `WFO_CORE_API_URL` | *(derived)* | Base URL for a form field's relative `optionsSource.url` and for Core export downloads. When unset, uses the origin of `WFO_CORE_MCP_URL` |
 | `WFO_OPTIONS_HOSTS` | `[]` | Additional hosts allowed for absolute form-option URLs. Supply a JSON list, for example `["inventory.example.com:8443"]`. Entries match the URL's host and port exactly; allowed destinations receive the run's bearer token or fallback service token |
@@ -93,6 +93,18 @@ See [How to configure authentication and authorization](../guides/secure-agent.m
 | `WEB_CONCURRENCY` | `1` | Number of uvicorn worker processes. Read by uvicorn itself, so it applies to the container's default command and to `uvicorn orchestrator_agent.app:app` alike; `--workers` overrides it. The default is one process because of the in-memory state listed under [Worker processes](runtime.md#worker-processes): read it before you raise it |
 | `EVENT_LOOP_STALL_SECONDS` | `5` | Log a warning with the stack of the blocking code when the event loop of a process has not turned for this many seconds, and again for every further period the block lasts. `0` turns the watchdog off. See [Concurrency and the event loop](runtime.md#concurrency-and-the-event-loop) |
 | `A2A_TASK_DEADLINE_SECONDS` | `540` | The longest an A2A task may run. At the limit the run is cancelled and the task ends with the tool results gathered so far, marked as incomplete; with none it fails. Keep it below the caller's timeout (kagent's remote-agent tool waits 600 s). `0` turns the limit off. See [Cancellation and time limit](runtime.md#cancellation-and-time-limit) |
+
+## Substrate mode
+
+The agent as a kagent 1.0 Harness runtime. See [How to run the agent as a kagent Harness](../guides/kagent-harness.md).
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `AGENT_MODE` | `standalone` | `standalone` is the HTTP service with the AG-UI, A2A, chat completions and MCP adapters. `substrate` runs the agent as a kagent BYO runtime: private A2A over gRPC, no inbound authentication and no PostgreSQL (leave `DATABASE_URI` unset). It needs the `substrate` extra, which the `-substrate` image has. Explicit only: never detected. Any other value fails startup |
+| `SUBSTRATE_DATA_DIR` | `/data` | Where substrate mode keeps the conversation memory, under `orchestrator-agent/conversations/`, and the cached kagent bootstrap bundle. Put it on the Actor's persistent volume so that checkpoints and forks carry the memory. Startup fails when it is missing or not writable. Only read in substrate mode |
+
+Kagent sets `KAGENT_BOOTSTRAP_JSON`, `KAGENT_IDLE_TIMEOUT` and `KAGENT_DRAIN_TIMEOUT` for each Actor; do not set them by
+hand. The Langfuse and OpenTelemetry tracing and the event-loop watchdog are not set up in substrate mode.
 
 ## Result tables
 

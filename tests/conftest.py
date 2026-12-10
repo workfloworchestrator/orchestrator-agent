@@ -30,6 +30,15 @@ from orchestrator_agent.artifacts import ToolArtifact
 pytestmark = pytest.mark.search
 
 
+@pytest.fixture(autouse=True)
+def _service_token_allowed_again():
+    """No test leaks the substrate's ban on the service token (``forbid_service_token_for_runs``) to the others."""
+    yield
+    from orchestrator_agent import mcp_client
+
+    mcp_client._allow_service_token_for_runs()
+
+
 def make_artifact_event(
     tool_name: str,
     artifact: ToolArtifact,
@@ -144,4 +153,6 @@ def stub_a2a_persistence(persistence: Any, prior: Any = None) -> Any:
     instance = persistence.return_value
     instance.load_thread = AsyncMock(return_value=stored)
     instance.save_turn = AsyncMock(side_effect=lambda state, base: state)
+    instance.commit = AsyncMock()
+    instance.rollback = AsyncMock()
     return instance

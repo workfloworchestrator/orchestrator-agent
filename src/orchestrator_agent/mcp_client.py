@@ -31,7 +31,16 @@ Code inside a run that calls core itself (the form-fill skill) goes through the 
 run keeps to one session. A call outside a run (the chats endpoints, the startup contract check) opens a short-lived
 session as the person whose token is bound.
 
-With no token bound, the service (client-credentials) token from :mod:`orchestrator_agent.auth` is used.
+With no token bound, the service (client-credentials) token from :mod:`orchestrator_agent.auth` is used, unless the
+process has called :func:`forbid_service_token_for_runs` (substrate mode does, at startup): then a call with no
+person's token (a blank one is none) is refused rather than made as the service, and nothing is sent to core. The one
+exception is :func:`service_identity`, for the startup contract check, which lists tool definitions for no person.
+
+The refusal is a :class:`NoPersonTokenError`, but it does not always reach the caller as one. A direct HTTP call
+(:class:`CoreApi <orchestrator_agent.form_fill.widgets.source.CoreApi>`, GraphQL) raises it as it is; the MCP client
+wraps it: FastMCP raises a ``RuntimeError("Client failed to connect: ...")`` whose cause chain (inside an exception
+group) holds the ``NoPersonTokenError``. Use :func:`is_no_person_token` to recognise it whichever way it arrives;
+never test for the type alone.
 """
 
 from __future__ import annotations
@@ -64,6 +73,73 @@ logger = structlog.get_logger(__name__)
 # request. ``None`` means "fall back to the service token".
 _outbound_token: contextvars.ContextVar[str | None] = contextvars.ContextVar("wfo_outbound_token", default=None)
 
+# Whether a call with no person's token is refused rather than made with the service token. Set once, at startup, by
+# ``forbid_service_token_for_runs``; the standalone agent never sets it.
+_service_token_forbidden = False
+# Whether the code running now (and the tasks it starts) may use the service token although it is forbidden.
+_service_identity: contextvars.ContextVar[bool] = contextvars.ContextVar("wfo_service_identity", default=False)
+
+
+class NoPersonTokenError(Exception):
+    """A call to core had no person's token, and the service token may not stand in for it.
+
+    The MCP client may re-raise it wrapped (see :func:`is_no_person_token`), so do not catch this type alone.
+    """
+
+
+def is_no_person_token(error: BaseException) -> bool:
+    """Whether ``error`` is, or was caused by, a :class:`NoPersonTokenError`.
+
+    FastMCP re-raises a failure to connect as a ``RuntimeError``, with the original in its ``__cause__`` chain and
+    inside an exception group, so the type alone would miss it on the MCP path. This looks through ``__cause__``,
+    ``__context__`` and the members of exception groups, at any depth, visits each error once (a cycle ends) and
+    never raises.
+    """
+    pending: list[BaseException] = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        seen.add(id(current))
+        if isinstance(current, NoPersonTokenError):
+            return True
+        members = current.exceptions if isinstance(current, BaseExceptionGroup) else ()
+        pending.extend(
+            linked
+            for linked in (current.__cause__, current.__context__, *members)
+            if linked is not None and id(linked) not in seen
+        )
+    return False
+
+
+def forbid_service_token_for_runs() -> None:
+    """From now on a call to core with no person's token fails with :class:`NoPersonTokenError`.
+
+    Call it once at startup. Only code inside :func:`service_identity` may still use the service token.
+    """
+    global _service_token_forbidden  # noqa: PLW0603 - a process-wide switch, set once at startup
+    _service_token_forbidden = True
+
+
+def _allow_service_token_for_runs() -> None:
+    """Undo :func:`forbid_service_token_for_runs`; for tests, so that the switch does not outlive the test."""
+    global _service_token_forbidden  # noqa: PLW0603 - the test hook of the switch above
+    _service_token_forbidden = False
+
+
+@contextmanager
+def service_identity() -> Generator[None, None, None]:
+    """Let the code in the block, and the tasks it starts, call core as the service although that is forbidden.
+
+    For work that is no person's, such as listing tool definitions at startup. It is scoped by a context variable,
+    so it never reaches a task that was started outside the block. A person's token bound inside the block still
+    wins over the service token.
+    """
+    reset_token = _service_identity.set(True)
+    try:
+        yield
+    finally:
+        _service_identity.reset(reset_token)
+
 
 @contextmanager
 def bind_outbound_token(token: str | None) -> Generator[None, None, None]:
@@ -77,7 +153,9 @@ def bind_outbound_token(token: str | None) -> Generator[None, None, None]:
     The token is picked up when the run starts, and that run's MCP session keeps it: each run opens a session of its
     own (see :func:`build_core_toolset`), so runs for different people never share one.
 
-    Passing ``None`` is a no-op (the service token is used instead).
+    Passing ``None`` is a no-op (the service token is used instead, unless :func:`forbid_service_token_for_runs`
+    was called: then the call is refused with a :class:`NoPersonTokenError`, which the MCP client may wrap; see
+    :func:`is_no_person_token`).
     """
     reset_token = _outbound_token.set(token)
     try:
@@ -148,6 +226,9 @@ class _ContextVarBearerAuth(httpx.Auth):
     tokens expire) -- refresh once and retry, mirroring
     ``oauth2_lib.async_api_client.AsyncAuthMixin.request``. A person's token is
     forwarded as-is and never refreshed: it's the caller's credential, not ours.
+
+    Once :func:`forbid_service_token_for_runs` has been called, this is the one place that enforces it: with no
+    person's token (and outside :func:`service_identity`) the request is refused before any service token is read.
     """
 
     def __init__(self, token: str | None = None) -> None:
@@ -155,6 +236,8 @@ class _ContextVarBearerAuth(httpx.Auth):
 
     async def async_auth_flow(self, request: httpx.Request) -> AsyncGenerator[httpx.Request, httpx.Response]:
         per_run_token = self._token if self._token is not None else _outbound_token.get()
+        if _service_token_forbidden and not _service_identity.get() and not (per_run_token or "").strip():
+            raise NoPersonTokenError("no person's token reached the agent; Core is not called as the service")
         token = per_run_token if per_run_token is not None else await token_manager.get_token()
         if token:
             request.headers["Authorization"] = f"Bearer {token}"
@@ -362,8 +445,11 @@ def build_core_toolset() -> MCPToolset[Any]:
     """Build the MCPToolset template pointed at orchestrator-core's ``/mcp``.
 
     Every agent run enters a copy of it with a session of its own, authenticated as the person the run belongs to
-    (:func:`bind_outbound_token`), or with the service token when none is bound. Runs for different people therefore
-    never share a session, and so never share a token. See :class:`_CoreToolset` for calls outside a run.
+    (:func:`bind_outbound_token`), or with the service token when none is bound; once the service token is forbidden
+    (:func:`forbid_service_token_for_runs`) a session with no person's token cannot be opened, and the failure is a
+    ``RuntimeError`` from FastMCP whose cause chain holds the :class:`NoPersonTokenError` (see
+    :func:`is_no_person_token`). Runs for different people therefore never share a session, and so never share a
+    token. See :class:`_CoreToolset` for calls outside a run.
     The tool schemas are sent with each argument's ``$ref`` inlined (see :func:`inline_argument_refs`); a model that
     still sends stringified JSON in an object argument has it decoded before the call (see
     :func:`decode_stringified_json`), and core's validation rejections are reworded for the model (see
@@ -429,8 +515,12 @@ async def verify_tool_contract(toolset: MCPToolset[Any]) -> None:
 
 __all__ = [
     "AbstractToolset",
+    "NoPersonTokenError",
     "bind_outbound_token",
     "build_core_toolset",
+    "forbid_service_token_for_runs",
+    "is_no_person_token",
     "run_copy",
+    "service_identity",
     "verify_tool_contract",
 ]

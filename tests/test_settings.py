@@ -11,12 +11,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 from openai.resources.chat.completions import AsyncCompletions
 from openai.types.chat import ChatCompletion, ChatCompletionMessage
 from openai.types.chat.chat_completion import Choice
+from pydantic import ValidationError
 from pydantic_ai import Agent
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.azure import AzureProvider
@@ -211,3 +213,30 @@ def test_langfuse_disabled_by_default():
 def test_langfuse_enabled_from_env():
     settings = AgentSettings()
     assert settings.LANGFUSE_ENABLED is True
+
+
+def test_agent_mode_defaults_to_standalone(monkeypatch):
+    monkeypatch.delenv("AGENT_MODE", raising=False)
+    assert AgentSettings().AGENT_MODE == "standalone"
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [pytest.param("standalone", id="standalone"), pytest.param("substrate", id="substrate")],
+)
+def test_agent_mode_accepts_the_known_modes(mode):
+    assert AgentSettings(AGENT_MODE=mode).AGENT_MODE == mode
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [pytest.param("Substrate", id="wrong-case"), pytest.param("other", id="unknown")],
+)
+def test_agent_mode_rejects_anything_else(mode):
+    with pytest.raises(ValidationError):
+        AgentSettings(AGENT_MODE=mode)
+
+
+def test_substrate_data_dir_defaults_to_data(monkeypatch):
+    monkeypatch.delenv("SUBSTRATE_DATA_DIR", raising=False)
+    assert AgentSettings().SUBSTRATE_DATA_DIR == Path("/data")
