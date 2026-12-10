@@ -566,3 +566,69 @@ async def test_a_cancel_is_settled_only_after_the_run_has_unwound(
     assert len(settles) == 1
     assert calls_when_unwound[0] <= settles[0]
     assert fake.tasks[task_id][0].status.state == a2a_pb2.TASK_STATE_CANCELED
+
+
+# A new send reads the session id (and, but for the last, the task) four times before its first save lands:
+# ActiveTask.start's GetTask, the producer's GetTask, the consumer's GetTask for the initial event, then the save.
+CONSUMER_READ = 3
+FIRST_SAVE_READ = 4
+
+
+def fail_the_consumers_get_task(fake: FakeTaskStoreService, store: KAgentTaskStore, monkeypatch: Any) -> None:
+    fake.fail("GetTask", grpc.StatusCode.INTERNAL, after=CONSUMER_READ - 1)
+
+
+def unreadable_identity_at(read: int) -> Callable[[FakeTaskStoreService, KAgentTaskStore, Any], None]:
+    def inject(fake: FakeTaskStoreService, store: KAgentTaskStore, monkeypatch: Any) -> None:
+        session_id = store._session_id
+        reads = 0
+
+        async def flaky_session_id() -> str:
+            nonlocal reads
+            reads += 1
+            if reads == read:
+                raise PermissionError("identity unreadable")
+            return await session_id()
+
+        monkeypatch.setattr(store, "_session_id", flaky_session_id)
+
+    return inject
+
+
+@pytest.mark.parametrize(
+    ("inject", "error"),
+    [
+        pytest.param(fail_the_consumers_get_task, grpc.aio.AioRpcError, id="consumer-get-task-fails"),
+        pytest.param(unreadable_identity_at(CONSUMER_READ), PermissionError, id="identity-unreadable-at-the-read"),
+        pytest.param(unreadable_identity_at(FIRST_SAVE_READ), PermissionError, id="identity-unreadable-at-the-save"),
+    ],
+)
+async def test_a_failed_read_before_the_first_save_stops_the_run_and_frees_the_session(
+    serve: Callable[[AgentExecutor], SubstrateRequestHandler],
+    store: KAgentTaskStore,
+    fake: FakeTaskStoreService,
+    monkeypatch: pytest.MonkeyPatch,
+    inject: Callable[[FakeTaskStoreService, KAgentTaskStore, Any], None],
+    error: type[Exception],
+) -> None:
+    async def script(context: RequestContext, events: EventQueue) -> None:
+        await events.enqueue_event(status(context, a2a_pb2.TASK_STATE_COMPLETED))
+
+    executor = ScriptedExecutor(script)
+    handler = serve(executor)
+    inject(fake, store, monkeypatch)
+
+    with pytest.raises(error):
+        await within(send_unary(handler, send_request("lost")))
+
+    # The turn waiting for its first save was stopped, so the session's execution lock is free again.
+    await within(store._execution_lock.acquire())
+    store._execution_lock.release()
+    assert executor.contexts == []
+    assert "CreateTask" not in call_names(fake)
+
+    result = await within(send_unary(handler, send_request("again")))
+
+    assert result.status.state == a2a_pb2.TASK_STATE_COMPLETED
+    assert len(executor.contexts) == 1
+    assert list(fake.tasks) == [result.id]

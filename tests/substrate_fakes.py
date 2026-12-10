@@ -40,12 +40,13 @@ class FakeTaskStoreService(task_store_pb2_grpc.TaskStoreServiceServicer):
         self.calls: list[tuple[Any, ...]] = []
         self.requests: list[Any] = []
         self.metadata: list[tuple[tuple[str, str], ...]] = []
-        self._failures: defaultdict[str, deque[grpc.StatusCode]] = defaultdict(deque)
+        # Per RPC, what each next call gets: a status code to reject it with, or None to serve it.
+        self._failures: defaultdict[str, deque[grpc.StatusCode | None]] = defaultdict(deque)
         self._arrived = asyncio.Condition()
 
-    def fail(self, rpc: str, code: grpc.StatusCode, times: int = 1) -> None:
-        """Reject the next ``times`` calls of ``rpc`` with ``code``."""
-        self._failures[rpc].extend([code] * times)
+    def fail(self, rpc: str, code: grpc.StatusCode, times: int = 1, *, after: int = 0) -> None:
+        """Serve the next ``after`` calls of ``rpc``, then reject the ``times`` calls after them with ``code``."""
+        self._failures[rpc].extend([None] * after + [code] * times)
 
     async def wait_for_call(self, matches: Callable[[tuple[Any, ...]], bool]) -> None:
         """Return once a recorded call ``matches``, including one recorded before this was awaited."""
@@ -60,8 +61,9 @@ class FakeTaskStoreService(task_store_pb2_grpc.TaskStoreServiceServicer):
         )
         async with self._arrived:
             self._arrived.notify_all()
-        if failures := self._failures[call[0]]:
-            await context.abort(failures.popleft(), f"scripted {call[0]} failure")
+        failures = self._failures[call[0]]
+        if code := failures.popleft() if failures else None:
+            await context.abort(code, f"scripted {call[0]} failure")
 
     async def GetTask(
         self, request: task_store_pb2.TaskStoreServiceGetTaskRequest, context: grpc.aio.ServicerContext
