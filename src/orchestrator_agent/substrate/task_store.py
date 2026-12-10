@@ -23,7 +23,8 @@ the ``*_KEY`` request-state entries below:
 - a boundary state (completed, canceled, failed, rejected, input-required, auth-required) saved after the native run
   stopped is settled once that run has unwound, after the run's ``BEFORE_SETTLE_KEY`` hook (rule 4);
 - ``UNAVAILABLE`` and ``DEADLINE_EXCEEDED`` are retried, 4 attempts with a 0.1 s doubling back-off, nothing else is;
-  a failed save cancels the request's producer and fails every later save of that request (rule 5);
+  a failed save cancels the request's producer and fails every later save of that request (rule 5); so does a failed
+  read while a turn waits for its first save, which would otherwise keep that turn, and the session, waiting;
 - the ``x-kagent-dispatch-id`` request header is forwarded as ``dispatch_id`` (rule 6).
 """
 
@@ -99,6 +100,21 @@ _BACKOFF_SECONDS = 0.1
 
 _Response = TypeVar("_Response", bound=Message)
 _Sleep = Callable[[float], Awaitable[None]]
+_SaveRequest = task_store_pb2.TaskStoreServiceCreateTaskRequest | task_store_pb2.TaskStoreServiceUpdateTaskRequest
+_SaveResponse = task_store_pb2.TaskStoreServiceCreateTaskResponse | task_store_pb2.TaskStoreServiceUpdateTaskResponse
+
+
+def _stop_producer(context: ServerCallContext) -> None:
+    """Cancel the request's native run, unless the caller is that run itself."""
+    producer: asyncio.Task[Any] | None = context.state.get(PRODUCER_KEY)
+    if producer is not None and producer is not asyncio.current_task():
+        producer.cancel()
+
+
+def _first_save_pending(context: ServerCallContext) -> bool:
+    """Whether the request's native run is waiting for its turn's first save (rule 2)."""
+    persisted: asyncio.Event | None = context.state.get(PERSISTED_KEY)
+    return persisted is not None and not persisted.is_set()
 
 
 class KAgentTaskStore(TaskStore):
@@ -149,38 +165,23 @@ class KAgentTaskStore(TaskStore):
             # Once a save is uncertain, the SDK must not replace that mutation
             # with a synthetic FAILED update at the same expected version.
             raise InternalError("task persistence failed") from failure
-        versions = self._versions(context)
-        if task.id not in versions:
-            await self.get(task.id, context)
-        version = versions[task.id]
-        session_id = await self._session_id()
-        dispatch_id = context.state.get("headers", {}).get(DISPATCH_HEADER)
-        # Building the request copies the task: the SDK mutates its cached protobuf task in place.
-        request: Message
-        if version == 0:
-            request = task_store_pb2.TaskStoreServiceCreateTaskRequest(
-                session_id=session_id, task=task, dispatch_id=dispatch_id
-            )
-            method = self.client.task_store.CreateTask
-        else:
-            request = task_store_pb2.TaskStoreServiceUpdateTaskRequest(
-                session_id=session_id, task=task, expected_version=version, dispatch_id=dispatch_id
-            )
-            method = self.client.task_store.UpdateTask
-        # The state this save persists, read before awaiting for the same reason.
-        state = task.status.state
         try:
-            result: (
-                task_store_pb2.TaskStoreServiceCreateTaskResponse | task_store_pb2.TaskStoreServiceUpdateTaskResponse
-            ) = await self._call(method, request)
+            session_id, method, request = await self._save_request(task, context)
+        except (Exception, asyncio.CancelledError):
+            # Nothing reached the controller, so nothing is uncertain. The native run still stops: it must not
+            # work past a failed save, nor wait forever for a first save that will not land.
+            _stop_producer(context)
+            raise
+        # The state this save persists, from the request's copy of the task.
+        state = request.task.status.state
+        try:
+            result: _SaveResponse = await self._call(method, request)
         except (Exception, asyncio.CancelledError) as failure:
             # A cancelled save is as uncertain as a failed one: it may have committed.
             context.state[FAILED_SAVE_KEY] = failure
             # The SDK closes its event queue on a store error but awaits the producer. Stop the native
             # run too: it must not keep issuing tool work after persistence became unavailable or conflicted.
-            producer: asyncio.Task[Any] | None = context.state.get(PRODUCER_KEY)
-            if producer is not None and producer is not asyncio.current_task():
-                producer.cancel()
+            _stop_producer(context)
             raise
         # Re-read the map: a cancellation drops this request's versions while a save is in flight.
         self._versions(context)[task.id] = result.version
@@ -189,7 +190,38 @@ class KAgentTaskStore(TaskStore):
         if context.state.get(NATIVE_SETTLED_KEY) and state in BOUNDARY_STATES:
             await self._settle(task.id, session_id, result.version, context)
 
+    async def _save_request(
+        self, task: a2a_pb2.Task, context: ServerCallContext
+    ) -> tuple[str, Callable[..., Awaitable[_SaveResponse]], _SaveRequest]:
+        """The session id, the RPC and the request saving ``task`` at this request's version of it."""
+        versions = self._versions(context)
+        if task.id not in versions:
+            await self.get(task.id, context)
+        version = versions[task.id]
+        session_id = await self._session_id()
+        dispatch_id = context.state.get("headers", {}).get(DISPATCH_HEADER)
+        # Building the request copies the task: the SDK mutates its cached protobuf task in place.
+        if version == 0:
+            create = task_store_pb2.TaskStoreServiceCreateTaskRequest(
+                session_id=session_id, task=task, dispatch_id=dispatch_id
+            )
+            return session_id, self.client.task_store.CreateTask, create
+        update = task_store_pb2.TaskStoreServiceUpdateTaskRequest(
+            session_id=session_id, task=task, expected_version=version, dispatch_id=dispatch_id
+        )
+        return session_id, self.client.task_store.UpdateTask, update
+
     async def get(self, task_id: str, context: ServerCallContext) -> a2a_pb2.Task | None:
+        try:
+            return await self._get(task_id, context)
+        except (Exception, asyncio.CancelledError):
+            # The SDK reads the task before a new turn's first save. Should that read fail, the save never runs,
+            # and the native run, waiting for it while holding the execution lock, would block the session.
+            if _first_save_pending(context):
+                _stop_producer(context)
+            raise
+
+    async def _get(self, task_id: str, context: ServerCallContext) -> a2a_pb2.Task | None:
         request = task_store_pb2.TaskStoreServiceGetTaskRequest(session_id=await self._session_id(), task_id=task_id)
         try:
             response: task_store_pb2.TaskStoreServiceGetTaskResponse = await self._call(
