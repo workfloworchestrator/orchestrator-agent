@@ -126,7 +126,7 @@ class TestSupersede:
             newer = asyncio.create_task(run("newer", newer_text, supersede=True))
             await asyncio.sleep(0.01)
         decisions = [e["decision"] for e in logs if "decision" in e]
-        assert decisions == (["superseded"] if superseded else ["queued"])
+        assert decisions == (["superseded"] if superseded else ["kept"])
         assert all("reason" in e for e in logs if "decision" in e)
 
         release.set()

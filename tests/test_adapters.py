@@ -51,6 +51,7 @@ from .conftest import (
     make_text_result_event,
     minimal_run_input,
     mock_event_stream,
+    stub_a2a_persistence,
 )
 
 SAMPLE_ARTIFACT = QueryArtifact(
@@ -154,9 +155,7 @@ class TestWFOAgentExecutor:
         load_state -> None, snapshot -> no-op.
         """
         with patch("orchestrator_agent.adapters.a2a.adapter.PostgresStatePersistence") as mock_cls:
-            instance = mock_cls.return_value
-            instance.load_state = AsyncMock(return_value=None)
-            instance.snapshot = AsyncMock()
+            stub_a2a_persistence(mock_cls)
             yield
 
     @pytest.mark.asyncio
@@ -215,14 +214,14 @@ class TestWFOAgentExecutor:
         prior = SearchState(form_fill=session)
         agent = _agent_mock(lambda: mock_event_stream(make_text_result_event("Started")))
         with patch("orchestrator_agent.adapters.a2a.adapter.PostgresStatePersistence") as mock_cls:
-            mock_cls.return_value.load_state = AsyncMock(return_value=prior)
-            mock_cls.return_value.snapshot = AsyncMock()
+            stub_a2a_persistence(mock_cls, prior)
             await WFOAgentExecutor(agent).execute(_make_request_context("yes, go ahead"), EventQueueLegacy())
 
             _args, kwargs = agent._last_call
             assert kwargs["deps"].state.form_fill == session
             # The snapshot at the end of the turn carries the (same) state object onward.
-            mock_cls.return_value.snapshot.assert_awaited_once_with(kwargs["deps"].state)
+            mock_cls.return_value.save_turn.assert_awaited_once()
+            assert mock_cls.return_value.save_turn.await_args.args[0] is kwargs["deps"].state
 
     @pytest.mark.asyncio
     @patch("orchestrator.core.db.db")
@@ -232,8 +231,7 @@ class TestWFOAgentExecutor:
         seen = []
         agent = _agent_doing(lambda state: seen.append(state.form_fill), text="ok")
         with patch("orchestrator_agent.adapters.a2a.adapter.PostgresStatePersistence") as mock_cls:
-            mock_cls.return_value.load_state = AsyncMock(return_value=SearchState(form_fill=open_form))
-            mock_cls.return_value.snapshot = AsyncMock()
+            stub_a2a_persistence(mock_cls, SearchState(form_fill=open_form))
             msg = Message(role=Role.ROLE_USER, parts=[Part(text="continue")], message_id=str(uuid.uuid4()))
             ctx = RequestContext(
                 call_context=ServerCallContext(),
@@ -266,8 +264,7 @@ class TestWFOAgentExecutor:
         """
         agent = _agent_mock(lambda: mock_event_stream(make_text_result_event("ok")))
         with patch("orchestrator_agent.adapters.a2a.adapter.PostgresStatePersistence") as mock_cls:
-            mock_cls.return_value.load_state = AsyncMock(return_value=None)
-            mock_cls.return_value.snapshot = AsyncMock()
+            stub_a2a_persistence(mock_cls)
             msg = Message(role=Role.ROLE_USER, parts=[Part(text="hi")], message_id=str(uuid.uuid4()))
             ctx = RequestContext(
                 call_context=ServerCallContext(state={"headers": headers}),
@@ -340,15 +337,14 @@ class TestWFOAgentExecutor:
 
         agent = _agent_doing(claimed, text='{"workflow_key":"w","status":"started"}\n\n| table |')
         with patch("orchestrator_agent.adapters.a2a.adapter.PostgresStatePersistence") as mock_cls:
-            mock_cls.return_value.load_state = AsyncMock(return_value=None)
-            mock_cls.return_value.snapshot = AsyncMock()
+            stub_a2a_persistence(mock_cls)
             queue = EventQueueLegacy()
             await WFOAgentExecutor(agent).execute(_make_request_context("create a lightpath"), queue)
             events = await _collect_events(queue)
             last = [e for e in events if isinstance(e, TaskStatusUpdateEvent)][-1]
             assert last.status.state == TaskState.TASK_STATE_COMPLETED
             assert last.status.message.parts[0].text == '{"workflow_key":"w","status":"started"}'
-            (snapshot_state,), _ = mock_cls.return_value.snapshot.await_args
+            (snapshot_state, _base), _ = mock_cls.return_value.save_turn.await_args
             dumped = snapshot_state.model_dump(mode="json")  # what this turn carried is transient
             assert not {"form_reply", "form_input", "hitl"} & set(dumped)
 
@@ -501,9 +497,7 @@ class TestWFOAgentExecutorCancellation:
     @pytest.fixture(autouse=True)
     def _stub_persistence(self):
         with patch("orchestrator_agent.adapters.a2a.adapter.PostgresStatePersistence") as mock_cls:
-            instance = mock_cls.return_value
-            instance.load_state = AsyncMock(return_value=None)
-            instance.snapshot = AsyncMock()
+            stub_a2a_persistence(mock_cls)
             yield
 
     @pytest.mark.parametrize(
@@ -544,7 +538,7 @@ class TestWFOAgentExecutorCancellation:
         [
             pytest.param("aggregate X", "aggregate X", True, id="retry-supersedes"),
             pytest.param("aggregate  X ", "aggregate\nX", True, id="retry-with-other-whitespace-supersedes"),
-            pytest.param("aggregate X", "fetch subscription Y", False, id="parallel-different-request-queues"),
+            pytest.param("aggregate X", "fetch subscription Y", False, id="parallel-different-request-runs-alongside"),
         ],
     )
     @pytest.mark.asyncio
@@ -561,14 +555,13 @@ class TestWFOAgentExecutorCancellation:
         await asyncio.sleep(0.05)
 
         assert older.cancelled() is older_is_cancelled
-        assert newer.done() is older_is_cancelled  # a request that is not a retry waits for the one running
-        if not older_is_cancelled:
-            assert agent.calls == 1  # the newer one has not started
-            older.cancel()  # the run ends (here: by cancel) and the queued request goes on
-            await asyncio.gather(older, return_exceptions=True)
-            await asyncio.wait_for(newer, timeout=1)
-        assert _states(await _collect_events(newer_queue))[-1] == TaskState.TASK_STATE_COMPLETED
+        assert newer.done()  # a retry replaces the running one; another request does not wait for it either
         assert agent.calls == 2
+        assert _states(await _collect_events(newer_queue))[-1] == TaskState.TASK_STATE_COMPLETED
+        if not older_is_cancelled:
+            assert not older.done()  # the other request is still running, untouched
+            older.cancel()
+            await asyncio.gather(older, return_exceptions=True)
 
     @pytest.mark.asyncio
     @patch("orchestrator.core.db.db")
@@ -652,14 +645,11 @@ class TestWFOAgentExecutorCancellation:
         monkeypatch.setattr(agent_settings, "A2A_TASK_DEADLINE_SECONDS", 0.05)
         history = [{"kind": "request", "parts": []}]
         with patch("orchestrator_agent.adapters.a2a.adapter.PostgresStatePersistence") as persistence:
-            persistence.return_value.load_state = AsyncMock(
-                return_value=SearchState(user_input="earlier", message_history=history)
-            )
-            persistence.return_value.snapshot = AsyncMock()
+            stub_a2a_persistence(persistence, SearchState(user_input="earlier", message_history=history))
             ex = WFOAgentExecutor(_ScriptedAgent({"events": _table_event(), "hang": True}))
             await ex.execute(_context_of("chat-1"), EventQueueLegacy())
 
-        assert persistence.return_value.snapshot.call_args.args[0].message_history == history
+        assert persistence.return_value.save_turn.call_args.args[0].message_history == history
 
 
 class TestClientDisconnect:
@@ -668,9 +658,7 @@ class TestClientDisconnect:
     @pytest.fixture(autouse=True)
     def _stub_persistence(self):
         with patch("orchestrator_agent.adapters.a2a.adapter.PostgresStatePersistence") as mock_cls:
-            instance = mock_cls.return_value
-            instance.load_state = AsyncMock(return_value=None)
-            instance.snapshot = AsyncMock()
+            stub_a2a_persistence(mock_cls)
             yield
 
     @staticmethod
@@ -739,8 +727,7 @@ class TestWFOAgentExecutorHITL:
     def _persistence(prior=None):
         patcher = patch("orchestrator_agent.adapters.a2a.adapter.PostgresStatePersistence")
         mock_cls = patcher.start()
-        mock_cls.return_value.load_state = AsyncMock(return_value=prior)
-        mock_cls.return_value.snapshot = AsyncMock()
+        stub_a2a_persistence(mock_cls, prior)
         return patcher, mock_cls
 
     async def _run(self, agent, context, prior=None):
@@ -750,7 +737,7 @@ class TestWFOAgentExecutorHITL:
             queue = EventQueueLegacy()
             await WFOAgentExecutor(agent).execute(context, queue)
             last = [e for e in await _collect_events(queue) if isinstance(e, TaskStatusUpdateEvent)][-1]
-            (snapshot_state,), _ = mock_cls.return_value.snapshot.await_args
+            (snapshot_state, _base), _ = mock_cls.return_value.save_turn.await_args
             assert mock_cls.call_args.kwargs["thread_id"] == "ctx-1"  # memory stays keyed on the context
             return last, snapshot_state
         finally:
@@ -907,9 +894,7 @@ class TestA2AEndpoint:
         load_state -> None, snapshot -> no-op.
         """
         with patch("orchestrator_agent.adapters.a2a.adapter.PostgresStatePersistence") as mock_cls:
-            instance = mock_cls.return_value
-            instance.load_state = AsyncMock(return_value=None)
-            instance.snapshot = AsyncMock()
+            stub_a2a_persistence(mock_cls)
             yield
 
     @pytest.fixture
@@ -1007,8 +992,7 @@ class TestA2AEndpoint:
         }
         transport = httpx.ASGITransport(app=a2a_app.app)
         with patch("orchestrator_agent.adapters.a2a.adapter.PostgresStatePersistence") as mock_cls:
-            mock_cls.return_value.load_state = AsyncMock(return_value=None)
-            mock_cls.return_value.snapshot = AsyncMock()
+            stub_a2a_persistence(mock_cls)
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
                 resp = await client.post("/", json=request)
         task = resp.json()["result"]

@@ -30,7 +30,7 @@ import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("DATABASE_URI", "postgresql://test:test@localhost:5432/test")
 
@@ -42,7 +42,13 @@ from pydantic_ai.messages import FunctionToolResultEvent, ToolReturnPart  # noqa
 
 from orchestrator_agent.adapters.a2a import A2AAdapter  # noqa: E402
 from orchestrator_agent.artifacts import QueryArtifact  # noqa: E402
-from tests.conftest import RESPONSIVE, make_text_result_event, mock_event_stream, spin  # noqa: E402
+from tests.conftest import (  # noqa: E402
+    RESPONSIVE,
+    make_text_result_event,
+    mock_event_stream,
+    spin,
+    stub_a2a_persistence,
+)
 
 HEAVY_QUESTION, CHEAP_QUESTION = "aggregate every port", "how many products?"
 A2A_HEADERS = {"A2A-Version": "1.0"}
@@ -89,8 +95,7 @@ def _first_call_spins(real: Callable[..., Any], started: threading.Event, stop: 
 @pytest.fixture
 def app() -> Iterator[FastAPI]:
     with patch("orchestrator_agent.adapters.a2a.adapter.PostgresStatePersistence") as persistence:
-        persistence.return_value.load_state = AsyncMock(return_value=None)
-        persistence.return_value.snapshot = AsyncMock()
+        stub_a2a_persistence(persistence)
         with patch("orchestrator.core.db.db"):
             adapter = A2AAdapter(_agent(), url="http://localhost:8080/")
             app = FastAPI()
