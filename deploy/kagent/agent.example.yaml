@@ -10,6 +10,14 @@
 #
 #   modelConfig:
 #     name: REPLACE_WITH_MODELCONFIG
+#
+# Egress: kagent's `spec.egressPolicyRefs` grants a runtime access to more destinations through EgressPolicy
+# resources in this namespace. NOT KNOWN YET: whether it applies to a BYO Actor, or what the Actor needs (Core's MCP
+# server and API and the LLM endpoint, see the header of harness.yaml, item 3). Uncomment and name a policy if the
+# cluster run shows it does:
+#
+#   egressPolicyRefs:
+#     - name: REPLACE_WITH_EGRESS_POLICY
 apiVersion: api.kagent.dev/v1alpha3
 kind: Agent
 metadata:

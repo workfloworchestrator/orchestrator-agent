@@ -12,7 +12,7 @@ See [Run the agent with your Orchestrator Core](../getting-started.md) for setup
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `DATABASE_URI` | *(required)* | PostgreSQL connection URI for the WFO database. Prefer the explicit `postgresql+psycopg://` scheme. A bare `postgresql://` also selects psycopg with the SQLAlchemy 2.1 version locked on `main` |
+| `DATABASE_URI` | *(required in standalone mode)* | PostgreSQL connection URI for the WFO database. Unset in [substrate mode](#substrate-mode), which does not use PostgreSQL. Prefer the explicit `postgresql+psycopg://` scheme. A bare `postgresql://` also selects psycopg with the SQLAlchemy 2.1 version locked on `main` |
 | `WFO_CORE_MCP_URL` | `http://localhost:8080/mcp` | URL of the Orchestrator Core MCP server that serves the domain tools the agent calls |
 | `WFO_CORE_API_URL` | *(derived)* | Base URL of Core's REST API, where a chat's export file is fetched from. When unset, uses the origin of `WFO_CORE_MCP_URL` |
 | `BASE_URL` | `http://localhost:8080` | Public URL of the agent, advertised in the A2A agent card |
