@@ -162,7 +162,7 @@ supplies the env value, so no image or command differs from the standalone servi
 
 ### 3. Runtime startup (substrate mode)
 
-1. Load the bootstrap bundle from `KAGENT_BOOTSTRAP_JSON` and verify its `sha256`; parse `config_json.runtime`
+1. Resolve the bootstrap bundle from the descriptor in `KAGENT_BOOTSTRAP_JSON` (see "Reference findings"), verify its digest; parse `config_json.runtime`
    (control plane URL, port, log level, name, namespace) and `agent_card_json` (served as the Agent Card).
 2. Start the A2A gRPC server on `runtime.port` (80) using the SDK's `GrpcHandler` over `DefaultRequestHandlerV2`
    with the **`KAgentTaskStore`** (below) and our executor.
@@ -230,7 +230,8 @@ validated as `session-<uuid>`.
 - SIGTERM handling runs in the lifespan shutdown: set `draining`, wait for the active turn (bounded), abort it with
   the "send again" FAILED message, then `ReportIdle`. uvicorn's graceful-shutdown timeout and the pod's termination
   grace period must exceed the drain timeout; the Harness manifest sets what is needed.
-- An actor that wakes with no work reports idle after `SUBSTRATE_IDLE_SECONDS` (new setting, default taken from
+- (Superseded by "Reference findings": the idle and drain timeouts are the controller's `KAGENT_IDLE_TIMEOUT` and
+  `KAGENT_DRAIN_TIMEOUT` env vars, not a new setting.) An actor that wakes with no work reports idle after `SUBSTRATE_IDLE_SECONDS` (new setting, default taken from
   kagent's reference, the builder reads the default from `_idle.py`).
 
 ### 8. The artefact
@@ -280,7 +281,42 @@ validated as `session-<uuid>`.
 - Which carrier `token_propagation` uses for the person's token and what the runtime config says about it
   (section 5 fixes the behaviour; the carrier is the builder's to find).
 
+## Reference findings (2026-12-10, after approval, from kagent's `kagent-core` runtime)
+
+Read while planning; they correct or sharpen the sections above.
+
+- **Bootstrap.** `KAGENT_BOOTSTRAP_JSON` is a small JSON *descriptor*
+  `{format_version: 1, revision, sha256, control_plane_url}`, not the bundle. The runtime uses the cached bundle at
+  `/data/kagent/bootstrap/bundle.pb` when its revision matches, else fetches it from `BootstrapService.GetBootstrapConfig`
+  (20 s budget, retry on UNAVAILABLE/DEADLINE_EXCEEDED, same `Bearer placeholder` metadata), verifies it, and saves it
+  atomically. The digest is SHA-256 over `format_version` (u32 big-endian) then, for `revision`, `config_json`,
+  `agent_card_json`, a u64 big-endian length and the bytes. kagent's own runtime writes under `/data`, which is
+  evidence that `/data` exists for session runtimes (not yet proof for BYO).
+- **Timeouts.** The controller passes `KAGENT_IDLE_TIMEOUT` (a Go duration; unset or invalid means idle reporting
+  off) and `KAGENT_DRAIN_TIMEOUT` (default 1200 s) as env vars. There is no `SUBSTRATE_IDLE_SECONDS` setting.
+- **Readiness and idle.** `/readyz` on 8081 is a bare asyncio listener answering `GET /readyz`, opened only after the
+  gRPC port is bound; each successful probe marks a wakeup that arms the idle timer.
+- **Drain.** After SIGTERM a session runtime must keep serving until it is suspended: exiting first crashes the Actor
+  and loses its turn. The runtime exits at once only on a second SIGTERM, or when the control plane will not suspend
+  it (`ReportIdle` failed for good). With uvicorn as the host this drain runs inside the lifespan shutdown and blocks
+  there; whether a second SIGTERM then ends the process is checked at the cluster gate.
+- **Call context.** gRPC invocation metadata becomes `call_context.state["headers"]` (lower-cased), and `x-user-id`
+  becomes the call's user. That is the structure our executor already reads (`_headers`), so `x-kagent-source`, the
+  lineage headers and `x-kagent-dispatch-id` need no new reading code. A client that disconnects does **not** cancel
+  the run in kagent's runtime, so our `CancelOnDisconnectRequestHandler` behaviour is not ported.
+- **`token_propagation` is not what the doc assumed.** `config_json.runtime.token_propagation.enabled` appears to
+  govern kagent's own runtime forwarding *its* service-account token and an `X-User-Id` on outgoing calls (see
+  `go/adk/pkg/auth/token.go`); nothing found says it delivers the person's OIDC token. The decision "Core sees the
+  person, never the service" stands and is implemented fail-closed, but **whether any carrier delivers the person's
+  token to this runtime is unverified and is a gate question**. If none does, v1 cannot call Core as the person; the
+  options then are the message-metadata path the standalone mode already reads (`auth_token`), or Core accepting a
+  kagent identity plus `x-user-id`, and that is a decision to bring back to the user, not to make in the plan.
+
 ## Order of work
+
+**Amended 2026-12-10 (while planning).** The cluster cannot be asked anything until a runtime that speaks the
+contract exists, so the gate comes after a thin vertical slice (stubs, task store, bootstrap, serve, drain) that is
+needed anyway; a changed design then costs little. The implementation plan follows this order.
 
 Milestone 0 is a gate, because three answers decide whether sections 6 and 8 hold: against a kagent 1.0 cluster (or
 kagent's own test harness), confirm that (1) `/data` is mounted and snapshotted for a BYO workload, (2) a minimal
