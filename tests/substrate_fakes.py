@@ -1,0 +1,118 @@
+"""In-process fakes of kagent's controller services for the substrate tests.
+
+``fake_controller()`` serves a :class:`FakeTaskStoreService` on a real ``grpc.aio`` server bound to an ephemeral local
+port and yields a real :class:`ControllerClient` connected to it, so the tests exercise the wire, the metadata and the
+status codes exactly as the store sees them in a pod.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict, deque
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
+
+import grpc
+from a2a.types import a2a_pb2
+
+from orchestrator_agent.substrate.controller import ControllerClient
+from orchestrator_agent.substrate.stubs import task_store_pb2, task_store_pb2_grpc
+
+
+class FakeTaskStoreService(task_store_pb2_grpc.TaskStoreServiceServicer):
+    """A TaskStoreService keeping ``(task, version)`` per id, with scripted failures.
+
+    ``calls`` records each RPC in arrival order, including the ones a scripted failure rejects:
+    ``("GetTask", task_id)``, ``("CreateTask", task_id)``, ``("UpdateTask", task_id, expected_version)``,
+    ``("ListTasks",)``, ``("SettleTask", task_id, version)`` and ``("ReportIdle",)``. ``requests`` and ``metadata``
+    hold each call's request message and its ``authorization`` metadata, in the same order.
+    """
+
+    def __init__(self) -> None:
+        self.tasks: dict[str, tuple[a2a_pb2.Task, int]] = {}
+        self.calls: list[tuple[Any, ...]] = []
+        self.requests: list[Any] = []
+        self.metadata: list[tuple[tuple[str, str], ...]] = []
+        self._failures: defaultdict[str, deque[grpc.StatusCode]] = defaultdict(deque)
+
+    def fail(self, rpc: str, code: grpc.StatusCode, times: int = 1) -> None:
+        """Reject the next ``times`` calls of ``rpc`` with ``code``."""
+        self._failures[rpc].extend([code] * times)
+
+    async def _record(self, call: tuple[Any, ...], request: Any, context: grpc.aio.ServicerContext) -> None:
+        self.calls.append(call)
+        self.requests.append(request)
+        self.metadata.append(
+            tuple((item.key, item.value) for item in context.invocation_metadata() if item.key == "authorization")
+        )
+        if failures := self._failures[call[0]]:
+            await context.abort(failures.popleft(), f"scripted {call[0]} failure")
+
+    async def GetTask(
+        self, request: task_store_pb2.TaskStoreServiceGetTaskRequest, context: grpc.aio.ServicerContext
+    ) -> task_store_pb2.TaskStoreServiceGetTaskResponse:
+        await self._record(("GetTask", request.task_id), request, context)
+        if request.task_id not in self.tasks:
+            await context.abort(grpc.StatusCode.NOT_FOUND, "task not found")
+        task, version = self.tasks[request.task_id]
+        return task_store_pb2.TaskStoreServiceGetTaskResponse(
+            stored=task_store_pb2.StoredTask(task=task, version=version)
+        )
+
+    async def CreateTask(
+        self, request: task_store_pb2.TaskStoreServiceCreateTaskRequest, context: grpc.aio.ServicerContext
+    ) -> task_store_pb2.TaskStoreServiceCreateTaskResponse:
+        await self._record(("CreateTask", request.task.id), request, context)
+        if request.task.id in self.tasks:
+            await context.abort(grpc.StatusCode.ALREADY_EXISTS, "task already exists")
+        self.tasks[request.task.id] = (request.task, 1)
+        return task_store_pb2.TaskStoreServiceCreateTaskResponse(version=1)
+
+    async def UpdateTask(
+        self, request: task_store_pb2.TaskStoreServiceUpdateTaskRequest, context: grpc.aio.ServicerContext
+    ) -> task_store_pb2.TaskStoreServiceUpdateTaskResponse:
+        await self._record(("UpdateTask", request.task.id, request.expected_version), request, context)
+        if request.task.id not in self.tasks:
+            await context.abort(grpc.StatusCode.NOT_FOUND, "task not found")
+        _, version = self.tasks[request.task.id]
+        if version != request.expected_version:
+            await context.abort(grpc.StatusCode.ABORTED, f"version {version}, expected {request.expected_version}")
+        self.tasks[request.task.id] = (request.task, version + 1)
+        return task_store_pb2.TaskStoreServiceUpdateTaskResponse(version=version + 1)
+
+    async def ListTasks(
+        self, request: task_store_pb2.TaskStoreServiceListTasksRequest, context: grpc.aio.ServicerContext
+    ) -> task_store_pb2.TaskStoreServiceListTasksResponse:
+        await self._record(("ListTasks",), request, context)
+        tasks = [task for task, _ in self.tasks.values()]
+        return task_store_pb2.TaskStoreServiceListTasksResponse(
+            result=a2a_pb2.ListTasksResponse(tasks=tasks, total_size=len(tasks))
+        )
+
+    async def SettleTask(
+        self, request: task_store_pb2.TaskStoreServiceSettleTaskRequest, context: grpc.aio.ServicerContext
+    ) -> task_store_pb2.TaskStoreServiceSettleTaskResponse:
+        await self._record(("SettleTask", request.task_id, request.version), request, context)
+        return task_store_pb2.TaskStoreServiceSettleTaskResponse()
+
+    async def ReportIdle(
+        self, request: task_store_pb2.TaskStoreServiceReportIdleRequest, context: grpc.aio.ServicerContext
+    ) -> task_store_pb2.TaskStoreServiceReportIdleResponse:
+        await self._record(("ReportIdle",), request, context)
+        return task_store_pb2.TaskStoreServiceReportIdleResponse()
+
+
+@asynccontextmanager
+async def fake_controller() -> AsyncIterator[tuple[ControllerClient, FakeTaskStoreService]]:
+    """Serve a fresh :class:`FakeTaskStoreService` locally and yield a client connected to it."""
+    fake = FakeTaskStoreService()
+    server = grpc.aio.server()
+    task_store_pb2_grpc.add_TaskStoreServiceServicer_to_server(fake, server)
+    port = server.add_insecure_port("localhost:0")
+    await server.start()
+    client = ControllerClient(f"http://localhost:{port}", timeout=5.0)
+    try:
+        yield client, fake
+    finally:
+        await client.aclose()
+        await server.stop(None)
