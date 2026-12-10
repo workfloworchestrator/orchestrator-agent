@@ -183,14 +183,27 @@ class TestAtomicity:
         assert thread is not None and thread.state.owner == "other"
 
 
+def _document(**changes: Any) -> bytes:
+    """A stored file with a whole envelope, the given fields replaced."""
+    document: dict[str, Any] = {"state": {}, "sequence": 0, "agent_type": "a2a", "updated_at": "2026-10-20T00:00:00Z"}
+    return json.dumps(document | changes).encode()
+
+
+# Strings that only the stored content holds: no log line may carry one of them.
+CONTENT = ("not a list", "SECRET-MARKER")
+_LEAKY_STATE = {"message_history": "not a list", "owner": ["SECRET-MARKER"], "query": {"x": "SECRET-MARKER"}}
+
 CORRUPT = [
     pytest.param(b'{"state": {"owner": "al', id="truncated-json"),
     pytest.param(b"", id="empty-file"),
     pytest.param(b"\xff\xfe not text", id="not-utf8"),
     pytest.param(b'["a", "list"]', id="wrong-shape-list"),
     pytest.param(b'{"sequence": 1}', id="wrong-shape-no-state"),
-    pytest.param(b'{"state": {"message_history": "not a list"}, "sequence": 0}', id="state-no-longer-validates"),
-    pytest.param(b'{"state": {}, "sequence": "x", "agent_type": "a2a", "updated_at": "yesterday"}', id="bad-metadata"),
+    pytest.param(_document(state=_LEAKY_STATE), id="state-no-longer-validates"),
+    pytest.param(_document(updated_at="yesterday"), id="updated-at-is-not-a-timestamp"),
+    pytest.param(_document(sequence="x"), id="sequence-is-text"),
+    pytest.param(_document(sequence=True), id="sequence-is-a-bool"),
+    pytest.param(_document(sequence=-1), id="sequence-is-negative"),
 ]
 
 
@@ -215,7 +228,7 @@ class TestCorruptFile:
         assert error["conversation"] == _digest(CONVERSATION)
         assert error["reason"]
         assert CONVERSATION not in str(logs)
-        assert "not a list" not in str(logs)  # never the content
+        assert not [text for text in CONTENT if text in str(logs)]  # never the content
 
         await persistence.save_turn(SearchState(owner="fresh"), None)
         await persistence.commit()
@@ -277,6 +290,28 @@ class TestConversationKey:
         for key in keys:
             thread = await _persistence(tmp_path, key).load_thread()
             assert thread is not None and thread.state.owner == key.encode("unicode_escape").decode()
+
+
+class TestPermissions:
+    @pytest.mark.asyncio
+    async def test_the_folders_and_files_are_private_to_the_runtime(self, tmp_path: Path) -> None:
+        previous = os.umask(0)  # what a loose umask would allow: the modes are set, not inherited
+        try:
+            turn = _persistence(tmp_path)
+            await turn.save_turn(SearchState(owner="alice"), None)
+            staged = next(_folder(tmp_path).iterdir())
+            staged_mode = staged.stat().st_mode & 0o777
+            await turn.commit()
+        finally:
+            os.umask(previous)
+
+        modes = {
+            "orchestrator-agent": (tmp_path / "orchestrator-agent").stat().st_mode & 0o777,
+            "conversations": _folder(tmp_path).stat().st_mode & 0o777,
+            "staged": staged_mode,
+            "committed": _file(tmp_path).stat().st_mode & 0o777,
+        }
+        assert modes == {"orchestrator-agent": 0o700, "conversations": 0o700, "staged": 0o600, "committed": 0o600}
 
 
 class TestBackend:
