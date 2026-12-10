@@ -120,6 +120,13 @@ class KAgentTaskStore(TaskStore):
         self._execution_lock = asyncio.Lock()
         # Set when the native run of a task has unwound; a boundary save waits for it before settling.
         self._executions: dict[str, asyncio.Event] = {}
+        # The agent run of each turn still going, which a drain abort cancels.
+        self._running_turns: set[asyncio.Task[None]] = set()
+
+    def cancel_running_turns(self) -> None:
+        """Cancel the agent run of each turn still going; the drain does this once its deadline passed."""
+        for turn in self._running_turns:
+            turn.cancel()
 
     async def has_session(self) -> bool:
         """Report whether this runtime serves a session, rather than a local run or a template being prepared."""

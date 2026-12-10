@@ -8,8 +8,9 @@ status codes exactly as the store sees them in a pod. ``fake_bootstrap()`` does 
 
 from __future__ import annotations
 
+import asyncio
 from collections import defaultdict, deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -26,7 +27,12 @@ class FakeTaskStoreService(task_store_pb2_grpc.TaskStoreServiceServicer):
     ``calls`` records each RPC in arrival order, including the ones a scripted failure rejects:
     ``("GetTask", task_id)``, ``("CreateTask", task_id)``, ``("UpdateTask", task_id, expected_version)``,
     ``("ListTasks",)``, ``("SettleTask", task_id, version)`` and ``("ReportIdle",)``. ``requests`` and ``metadata``
-    hold each call's request message and its ``authorization`` metadata, in the same order.
+    hold each call's request message and its ``authorization`` metadata, in the same order. ``wait_for_call`` lets a
+    test wait, without sleeping, until a matching call has arrived.
+
+    Not modelled: kagent's idempotent retries (a repeated ``CreateTask`` payload, or a repeated
+    ``UpdateTask(expected_version)``, answering with the version the first attempt committed), and ``SettleTask`` does
+    not check its version against the stored one. A test of a lost response after a commit needs these first.
     """
 
     def __init__(self) -> None:
@@ -35,10 +41,16 @@ class FakeTaskStoreService(task_store_pb2_grpc.TaskStoreServiceServicer):
         self.requests: list[Any] = []
         self.metadata: list[tuple[tuple[str, str], ...]] = []
         self._failures: defaultdict[str, deque[grpc.StatusCode]] = defaultdict(deque)
+        self._arrived = asyncio.Condition()
 
     def fail(self, rpc: str, code: grpc.StatusCode, times: int = 1) -> None:
         """Reject the next ``times`` calls of ``rpc`` with ``code``."""
         self._failures[rpc].extend([code] * times)
+
+    async def wait_for_call(self, matches: Callable[[tuple[Any, ...]], bool]) -> None:
+        """Return once a recorded call ``matches``, including one recorded before this was awaited."""
+        async with self._arrived:
+            await self._arrived.wait_for(lambda: any(map(matches, self.calls)))
 
     async def _record(self, call: tuple[Any, ...], request: Any, context: grpc.aio.ServicerContext) -> None:
         self.calls.append(call)
@@ -46,6 +58,8 @@ class FakeTaskStoreService(task_store_pb2_grpc.TaskStoreServiceServicer):
         self.metadata.append(
             tuple((item.key, item.value) for item in context.invocation_metadata() if item.key == "authorization")
         )
+        async with self._arrived:
+            self._arrived.notify_all()
         if failures := self._failures[call[0]]:
             await context.abort(failures.popleft(), f"scripted {call[0]} failure")
 
