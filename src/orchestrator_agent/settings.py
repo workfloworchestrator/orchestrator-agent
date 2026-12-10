@@ -74,8 +74,8 @@ class AgentSettings(BaseSettings):
     SUBSTRATE_DATA_DIR: Path = Field(
         default=Path("/data"),
         description="Directory the agent keeps its state in when AGENT_MODE is 'substrate': the conversation memory "
-        "and the plan state. It must exist and be writable, and should be on the Harness's persistent volume. "
-        "Startup fails otherwise.",
+        "(orchestrator-agent/conversations/<sha256>.json) and the cached kagent bootstrap bundle (kagent/bootstrap). "
+        "It must exist and be writable, and should be on the Harness's persistent volume. Startup fails otherwise.",
     )
     OAUTH2_OUTBOUND_ACTIVE: bool | None = Field(
         default=None,

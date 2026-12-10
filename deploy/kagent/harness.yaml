@@ -58,11 +58,10 @@ spec:
     #   value: '{"temperature": 0.2}'
     # - name: AGENT_DOMAIN_CONTEXT
     #   value: Circuit codes look like IS#### and map to the imsCircuitId field.
-    # Substrate mode checks no inbound token (access is the platform's boundary) and holds no client secret, so the
-    # service-account grant is off. The only service-identity call is the startup check of Core's tool list, which
-    # then goes out without a token; whether Core answers that is unconfirmed (a refusal fails startup).
-    - name: OAUTH2_ACTIVE
-      value: "false"
+    # Turns off the client-credentials service token, so no client secret is needed. Runs always use the person's
+    # token, whatever this says. The one call made without a person, the startup check of Core's tool list, then goes
+    # out without an Authorization header; startup fails if Core rejects a tokenless tool listing (unconfirmed which
+    # it does). This choice is the owner's to veto.
     - name: OAUTH2_OUTBOUND_ACTIVE
       value: "false"
     # SUBSTRATE_DATA_DIR defaults to /data. Set it only when the persistent volume is mounted elsewhere.

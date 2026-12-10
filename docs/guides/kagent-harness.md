@@ -14,8 +14,9 @@ agent's **substrate mode**. To let a kagent agent call the agent as a remote too
 
 ## What it is
 
-Kagent runs each Session as one *Actor* on a *WorkerPool*, with a durable `/data` volume that is snapshotted with the
-Actor. An `Agent` pairs a template with a **`Harness`** (`api.kagent.dev/v1alpha3`), and a Harness selects one runtime:
+Kagent runs each Session as one *Actor* on a *WorkerPool*. For kagent's managed runtimes, the Actor has a durable
+`/data` volume that is snapshotted with it; whether a BYO workload gets the same is not confirmed (see
+[What is not known yet](#what-is-not-known-yet)). An `Agent` pairs a template with a **`Harness`** (`api.kagent.dev/v1alpha3`), and a Harness selects one runtime:
 `kagent`, `codex`, `claude` or `byo`. In substrate mode this agent is a `byo` runtime: the same container image as the
 standalone service, started with `AGENT_MODE=substrate`.
 
@@ -81,6 +82,11 @@ Every setting of the agent is a plain environment variable, so everything in
 PostgreSQL is not used in substrate mode, and an empty value is rejected on import by orchestrator-core's settings.
 `KAGENT_BOOTSTRAP_JSON`, `KAGENT_IDLE_TIMEOUT` and `KAGENT_DRAIN_TIMEOUT` are set by kagent for each Actor; do not set
 them by hand.
+
+The example sets `OAUTH2_OUTBOUND_ACTIVE=false`. That turns off the client-credentials service token, so no client
+secret is needed. Runs always use the person's token, whatever the flag says. The one call made without a person, the
+check of Core's tool list at startup, then goes out without an `Authorization` header, and startup fails if Core
+rejects a tokenless tool listing; which Core does is unconfirmed. This choice is the owner's to veto.
 
 The example Agent has `harnessRef.name: orchestrator-agent` and a minimal `template.inline` with a description only; a
 `modelConfig` is optional for BYO harnesses.
@@ -165,8 +171,8 @@ stated as unconfirmed in the manifests too.
    a kagent identity with `x-user-id`) are a decision for the owner, not something the agent does by itself.
 3. **Egress.** The Actor is sandboxed and needs to reach Core's MCP server and API and the LLM endpoint, and nothing
    else: PostgreSQL is not used. Whether the Actor can reach them, and the kagent policy that allows it, is
-   unconfirmed. The startup check of Core's tool list runs without a token when outbound OAuth2 is off, as the example
-   sets it; if Core refuses that, the agent fails to start.
+   unconfirmed. Kagent's Agent has an `egressPolicyRefs` field that names `EgressPolicy` resources; whether it applies
+   to a BYO Actor is unconfirmed, and `deploy/kagent/agent.example.yaml` only points at it in a comment.
 4. **`/data`.** Whether it is mounted for a BYO workload, its size and how it is snapshotted.
 
 ## Status of the cluster work

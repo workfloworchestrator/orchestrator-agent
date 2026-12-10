@@ -31,6 +31,8 @@ IMAGE_PLACEHOLDER = "@sha256:REPLACE_WITH_DIGEST"
 # kagent's Harness CRD pattern for workload.image
 PINNED_IMAGE = re.compile(r"^[^\s@]+@sha256:[a-f0-9]{64}$")
 SECRET_WORDS = ("KEY", "TOKEN", "SECRET", "PASSWORD")
+# The summary step's `sed "s|PATTERN|REPLACEMENT|" FILE`
+SED_SUBSTITUTION = re.compile(r'sed "s\|(?P<pattern>[^|]*)\|(?P<replacement>[^|]*)\|" (?P<file>\S+)')
 
 
 def _load(path: Path) -> dict[str, Any]:
@@ -104,6 +106,11 @@ def test_harness_env_holds_no_secret(harness: dict[str, Any], word: str) -> None
     assert [name for name in _env(harness) if word in name.upper()] == []
 
 
+def test_harness_env_does_not_set_the_database(harness: dict[str, Any]) -> None:
+    # Substrate mode has no database; an empty DATABASE_URI is rejected by orchestrator-core's settings on import
+    assert "DATABASE_URI" not in _env(harness)
+
+
 def test_harness_env_values_are_literal_strings(harness: dict[str, Any]) -> None:
     assert all(isinstance(value, str) for value in _env(harness).values())
 
@@ -153,6 +160,21 @@ def test_ci_summary_step_runs_only_for_the_substrate_variant(ci: dict[str, Any])
     summaries = [step for step in _deploy_steps(ci) if "GITHUB_STEP_SUMMARY" in step.get("run", "")]
 
     assert [step.get("if") for step in summaries] == ["matrix.variant == 'substrate'"]
+
+
+def test_ci_summary_fills_in_the_placeholder_the_manifest_holds(ci: dict[str, Any], harness: dict[str, Any]) -> None:
+    """The sed pattern is the manifest's image string, so renaming the placeholder in one place only fails here."""
+    (summary,) = [step for step in _deploy_steps(ci) if "GITHUB_STEP_SUMMARY" in step.get("run", "")]
+    image = harness["spec"]["workload"]["image"]
+
+    (substitution,) = SED_SUBSTITUTION.finditer(summary["run"])
+
+    assert IMAGE_PLACEHOLDER in image
+    assert (substitution["pattern"], substitution["replacement"], substitution["file"]) == (
+        image,
+        "${image}",
+        "deploy/kagent/harness.yaml",
+    )
 
 
 @pytest.mark.parametrize(
