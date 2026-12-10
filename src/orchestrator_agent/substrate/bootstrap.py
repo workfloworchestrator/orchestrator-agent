@@ -71,7 +71,17 @@ DEFAULT_PORT = 80
 
 @dataclass(frozen=True)
 class RuntimeSettings:
-    """``config_json["runtime"]``: where the control plane is and how this runtime serves."""
+    """``config_json["runtime"]``: where the control plane is and how this runtime serves.
+
+    Two fields are parsed but not acted on:
+
+    - ``log_level`` is not applied: the agent's logging is configured from its own settings at import, before the
+      bootstrap is read, and stays so.
+    - ``token_propagation_enabled`` changes nothing: which carrier, if any, brings the person's token to this runtime
+      is unresolved (gate question 3), and what kagent's flag governs (its own runtime forwarding its service-account
+      token and an ``X-User-Id``) is not what this runtime needs. Core is called with the person's token from the
+      request or not at all (see :mod:`orchestrator_agent.substrate.identity`).
+    """
 
     control_plane_url: str
     gateway_url: str

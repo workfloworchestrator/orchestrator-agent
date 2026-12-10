@@ -471,6 +471,34 @@ async def test_a_failed_boundary_save_leaves_the_memory_as_it_was(
     assert (answer.code(), answer.details()) == (grpc.StatusCode.INTERNAL, outcome)
 
 
+async def test_a_settle_that_fails_after_the_commit_keeps_the_memory_and_frees_the_session(
+    serve: Callable[..., Any],
+) -> None:
+    """Pins a known gap (see ``substrate.task_store``): memory is then ahead of a task kagent has not settled."""
+    agent = StubAgent()
+
+    async with serve(agent) as served:
+        served.fake.fail("SettleTask", grpc.StatusCode.INTERNAL)
+        with pytest.raises(grpc.aio.AioRpcError) as failed:
+            await served.send(FIRST, context_id="chat-1")
+        [task_id] = served.created_task_ids()
+        committed = state_file(served.data_dir, "chat-1").exists()
+        stored, version = served.fake.tasks[task_id]
+        settles = [call for call in served.calls_of(task_id) if call[0] == "SettleTask"]
+        after = await served.send(THIRD, context_id="chat-1")
+
+    # The call fails with the RPC's error, as the SDK reports an error that is not its own.
+    assert failed.value.code() == grpc.StatusCode.UNKNOWN
+    assert "scripted SettleTask failure" in (failed.value.details() or "")
+    # The control plane holds the boundary saved, its one SettleTask failed; the memory holds the turn already.
+    assert stored.status.state == COMPLETED
+    assert settles == [("SettleTask", task_id, version)]
+    assert committed and staged_files(served.data_dir) == []
+    # The session is not wedged: the next turn is admitted and starts from that memory.
+    assert after.task.status.state == COMPLETED
+    assert remembered(agent, 1) == [FIRST, f"Answer to: {FIRST}"]
+
+
 # --- Review Focus 5: Core sees the person, or the task fails --------------------------------------------------------
 
 

@@ -28,7 +28,8 @@ Ported from kagent's ``kagent.core.a2a._task_store._SettledExecutor``. Around th
 - holds an idle activity for the whole execution, so a non-blocking send that returns early does not count the
   runtime idle while its turn goes on, and the turn's settlement reaches the idle monitor;
 - runs each turn's agent run as its own task, so a drain that ran out of time can cancel it; a run the drain aborted
-  ends as FAILED with :data:`RUNTIME_DRAIN_ABORTED_MESSAGE` instead of its own boundary (rule 7).
+  ends as FAILED with :data:`RUNTIME_DRAIN_ABORTED_MESSAGE` instead of its own boundary (rule 7), and the commit it
+  left is dropped and its discard hook run first, so settling that failure commits nothing of the turn.
 """
 
 from __future__ import annotations
@@ -221,6 +222,9 @@ class SettledExecutor(AgentExecutor):
         # A run the drain interrupted may end with its own status for the cancellation: the drain's failure, which
         # tells the user to send again, replaces it.
         aborted = cancelable and self.store.aborted and not queue.reached
+        if aborted:
+            # The turn fails: whatever commit its run left must not be made when that failure is settled.
+            await discard_unsettled_work(context.call_context)
         boundary = _drain_aborted_event(context) if aborted else queue.boundary
         if boundary is None:
             return False
