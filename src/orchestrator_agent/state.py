@@ -175,3 +175,6 @@ class SearchState(BaseModel):
     form_reply: Reply | None = Field(default=None, exclude=True)  # the form-fill reply of this turn; never persisted
     form_input: FormInput | None = Field(default=None, exclude=True)  # the human's response carried by this turn
     hitl: bool = Field(default=False, exclude=True)  # this turn's caller can show a pause (a form needs it)
+    # The messages this turn's run produced (pydantic-ai's ``new_messages``, stamped with the run's id, so a trimmed
+    # history does not hide them): what a save merges into a history that other turns extended meanwhile.
+    turn_messages: list[dict[str, Any]] = Field(default_factory=list, exclude=True)

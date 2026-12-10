@@ -41,6 +41,7 @@ import asyncio
 import json
 import uuid
 from collections.abc import AsyncGenerator, Sequence
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -75,7 +76,7 @@ from orchestrator_agent.adapters.a2a.kagent import HITL_EXTENSION_DESCRIPTION, H
 from orchestrator_agent.adapters.hitl import HumanInTheLoop
 from orchestrator_agent.capabilities.spec import skills_from_specs
 from orchestrator_agent.offload import off_loop
-from orchestrator_agent.persistence import PostgresStatePersistence
+from orchestrator_agent.persistence import PostgresStatePersistence, StoredThread
 from orchestrator_agent.scratch import conversation_folder
 from orchestrator_agent.settings import agent_settings
 from orchestrator_agent.state import FormInput
@@ -169,8 +170,9 @@ class WFOAgentExecutor(AgentExecutor):
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
         """Run the turn. A retry of this request (same conversation, same text) cancels it, as a cancel of the task does.
 
-        Other requests of the conversation (a planner sends several in parallel) queue behind each other instead.
-        A request without text (a form response carries its answer as data) is never taken for a retry.
+        Other requests of the conversation (a planner sends several in parallel) run at the same time; each merges
+        what it adds to the conversation's memory when it saves. A turn that continues an open form, or carries a
+        form response (its answer as data, no text: never taken for a retry), runs alone (see ``_hold``).
         """
         task_id = context.task_id or ""
         if context.call_context is not None:
@@ -178,7 +180,9 @@ class WFOAgentExecutor(AgentExecutor):
         self._running.add(task_id)
         try:
             request = request_key(context.get_user_input())
-            async with self._locks.turn(self._conversation(context), supersede=bool(request), request=request):
+            async with self._locks.turn(
+                self._conversation(context), supersede=bool(request), request=request, exclusive=False
+            ):
                 await self._execute(context, event_queue)
         except asyncio.CancelledError:
             await self._stopped(context, event_queue)
@@ -201,6 +205,26 @@ class WFOAgentExecutor(AgentExecutor):
                 await TaskUpdater(event_queue, task_id, context_id).cancel()
             except Exception:  # noqa: BLE001 - the queue may be closed already; the cancellation goes on regardless
                 logger.debug("A2A execute: cannot publish the cancellation", task_id=task_id, exc_info=True)
+
+    @asynccontextmanager
+    async def _hold(
+        self, conversation: str, persistence: PostgresStatePersistence, *, asks: bool
+    ) -> AsyncGenerator[StoredThread | None, None]:
+        """Hold the conversation as the turn needs it; the stored thread the turn starts from.
+
+        A turn that ``asks`` something (it has text) runs alongside the conversation's other such turns, unless the
+        conversation has a form open: then, like a form response, it runs alone, after the turns before it, so it
+        continues the form where the last step left it. Which one is known only once the thread is read, under
+        the shared hold; a turn that finds a form open lets go and waits for the conversation to itself.
+        """
+        if asks:
+            async with self._locks.shared(conversation):
+                base = await persistence.load_thread()
+                if base is None or base.state.form_fill is None:
+                    yield base
+                    return
+        async with self._locks.exclusive(conversation):
+            yield await persistence.load_thread()
 
     async def _execute(self, context: RequestContext, event_queue: EventQueue) -> None:
         task_id = context.task_id or ""
@@ -229,39 +253,40 @@ class WFOAgentExecutor(AgentExecutor):
             # The conversation's memory and open form. A form being filled spans turns: it is what the
             # skill continues, with the human's response to its stop when this message carries one.
             persistence = PostgresStatePersistence(thread_id=conversation, run_id=run_id, session=db.session)
-            prior_state = await persistence.load_state()
-            session = prior_state.form_fill if prior_state is not None else None
-            response = transport.read(session, context) if transport is not None else None
-            if isinstance(response, dict):  # the transport answers this message itself
-                await self._send(updater, NO_RESULTS, response)
-                return
+            async with self._hold(conversation, persistence, asks=bool(request_key(user_input))) as base:
+                prior_state = base.state if base is not None else None
+                session = prior_state.form_fill if prior_state is not None else None
+                response = transport.read(session, context) if transport is not None else None
+                if isinstance(response, dict):  # the transport answers this message itself
+                    await self._send(updater, NO_RESULTS, response)
+                    return
 
-            state, final_output = await run_turn(
-                self.agent,
-                db.session,
-                thread=conversation,
-                run_id=run_id,
-                agent_type="a2a",
-                prior_state=prior_state,
-                user_input=user_input,
-                hitl=transport is not None,
-                form_input=response if isinstance(response, FormInput) else None,
-                auth_token=auth_token,
-                on_artifact=self._publisher(updater),
-                scratch=await off_loop(conversation_folder, conversation, self._scratch_root(context)),
-                deadline=agent_settings.A2A_TASK_DEADLINE_SECONDS or None,
-            )
+                state, final_output = await run_turn(
+                    self.agent,
+                    db.session,
+                    thread=conversation,
+                    run_id=run_id,
+                    agent_type="a2a",
+                    prior_state=prior_state,
+                    user_input=user_input,
+                    hitl=transport is not None,
+                    form_input=response if isinstance(response, FormInput) else None,
+                    auth_token=auth_token,
+                    on_artifact=self._publisher(updater),
+                    scratch=await off_loop(conversation_folder, conversation, self._scratch_root(context)),
+                    deadline=agent_settings.A2A_TASK_DEADLINE_SECONDS or None,
+                )
 
-            reply = state.form_reply
-            stop = None
-            if reply is not None:
-                # The skill's reply, in place of the model's prose and rendered blocks — as a pause when
-                # it is a stop (recorded on the session, so before the snapshot).
-                final_output = transport.words(reply) if transport is not None else reply.text
-                stop = transport.pause(reply, state.form_fill, context) if transport is not None else None
+                reply = state.form_reply
+                stop = None
+                if reply is not None:
+                    # The skill's reply, in place of the model's prose and rendered blocks — as a pause when
+                    # it is a stop (recorded on the session, so before the snapshot).
+                    final_output = transport.words(reply) if transport is not None else reply.text
+                    stop = transport.pause(reply, state.form_fill, context) if transport is not None else None
 
-            await persistence.snapshot(state)
-            db.session.commit()
+                await persistence.save_turn(state, base)  # merges what other turns saved since ``base``
+                db.session.commit()
             await self._send(updater, final_output or NO_RESULTS, stop)
 
         except asyncio.CancelledError:

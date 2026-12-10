@@ -25,6 +25,7 @@ from orchestrator_agent.adapters.a2a import A2AHitl, WFOAgentExecutor
 from orchestrator_agent.adapters.chat import ChatCompletionsAdapter, ChatHitl, ChatRequest, LibreChatHitl
 from orchestrator_agent.adapters.chat.librechat import shown
 from orchestrator_agent.state import AskField, FormFillSession, FormInput, Reply, SearchState
+from tests.conftest import stub_a2a_persistence
 
 from .conftest import make_text_result_event, mock_event_stream
 
@@ -139,7 +140,7 @@ class TestA2AExecutorPicksTheTransport:
             patch("orchestrator_agent.adapters.a2a.adapter.PostgresStatePersistence") as persistence,
             patch("orchestrator.core.db.db"),
         ):
-            persistence.return_value.load_state = AsyncMock(return_value=None)
+            stub_a2a_persistence(persistence)
             queue = EventQueueLegacy()
             await WFOAgentExecutor(agent, transports=transports).execute(request, queue)
         events = []
