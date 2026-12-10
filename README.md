@@ -44,6 +44,15 @@ before starting it. Services on separate hosts or container addresses can each u
 docker compose up --build
 ```
 
+## kagent Harness
+
+With `AGENT_MODE=substrate` the same image runs as a [kagent](https://kagent.dev/docs/kagent) 1.0 BYO runtime (a
+`Harness`), so each conversation is a Session that can be snapshotted, checkpointed and forked; the conversation
+memory then lives under `/data` instead of PostgreSQL. It needs the `substrate` extra (the `-substrate` image tag).
+The manifests are in [`deploy/kagent/`](deploy/kagent/). It has not run on a cluster yet; see
+[How to run the agent as a kagent Harness](docs/guides/kagent-harness.md) and the
+[cluster runbook](docs/guides/kagent-harness-cluster-run.md).
+
 ## Demos
 
 ```bash
