@@ -19,8 +19,9 @@ token for Core.
 The gate is a small app in the same image, `orchestrator_agent.substrate.gate:app`. It speaks the same contract as the
 agent, so kagent treats it as a BYO runtime, but it does nothing else: each message is appended to
 `/data/gate/log.txt`, and the task completes with the number of lines in that file. It records the **names** of the
-request headers it receives (never their values, except whether `authorization` holds a bearer and the `x-user-id`),
-and whether a TCP connection to each host in `GATE_PROBE_HOSTS` opens.
+request headers it receives (never their values, except whether `authorization` holds a bearer, the `x-user-id`, and
+the bearer's unverified `iss`, `aud` and `azp` claims; never the token itself), and whether a TCP connection to each
+host in `GATE_PROBE_HOSTS` opens.
 
 ### Build and push the gate image
 
@@ -76,7 +77,7 @@ carrier for the person's token, the gateway rejects the runtime), stop and revis
 | --- | --- | --- |
 | 1 | Did the Session start and answer a message: did the gateway accept the runtime, and is the task COMPLETED in kagent? | Step 4 |
 | 2 | Is `/data` mounted (the log has lines that survive between messages)? Does a checkpoint restore bring back the log as of the checkpoint, and a fork the parent's log up to the checkpoint? | The line count in the reply, steps 4 and 8 |
-| 3 | Which header names reach the runtime, does `authorization` hold a bearer, and what is `x-user-id`? This is the person-token question. | The `headers:` line of `/data/gate/log.txt` on the Actor (see below) |
+| 3 | Which header names reach the runtime, does `authorization` hold a bearer, and what is `x-user-id`? Confirm the issuer (`iss`) is the person's OIDC provider: a bearer the gateway or router stamps with its own (kagent) issuer is a platform credential, not the person's token, and must not be taken for the carrier. This is the person-token question. | The `headers:` line of `/data/gate/log.txt` on the Actor (see below) |
 | 4 | Which of Core, the LLM endpoint and Postgres can the Actor reach, and how does a BYO Actor get an LLM key (the `kagent-credential-injected` placeholder from a `ModelConfig`, or something else)? | The `probe` lines of `log.txt`, also in the pod's log; add Postgres to `GATE_PROBE_HOSTS` to learn it |
 | 5 | When the pod is deleted mid-turn: is the turn refused or aborted with the resend message, and does a second SIGTERM end the process under uvicorn? | Step 7 |
 | 6 | Does a concurrent second send get the busy refusal (`session already has active work`)? | Step 6 |
@@ -90,7 +91,7 @@ Finish the file with the decision: continue, or revise the design. The lines a m
 
 ```text
 message: hello
-headers: ['authorization', 'content-type', 'x-kagent-dispatch-id', ...] bearer=True x-user-id='alice'
+headers: ['authorization', 'content-type', 'x-kagent-dispatch-id', ...] bearer=True x-user-id='alice' iss='https://idp.example/realms/surf' aud='orchestrator' azp='librechat'
 probe core.example:8080: ok
 ```
 
