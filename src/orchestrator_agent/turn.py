@@ -220,7 +220,7 @@ class RunIncompleteError(Exception):
 
 async def run_turn(
     agent: "WFOAgent",
-    db_session: Session,
+    db_session: Session | None,
     *,
     thread: str,
     run_id: UUID,
@@ -236,11 +236,11 @@ async def run_turn(
 ) -> tuple[SearchState, str]:
     """Run the agent for one turn of ``thread``; the run's state and its answer.
 
-    The run is recorded, the conversation's earlier turns are replayed as its message history, and its
-    open form is continued with ``form_input`` (the human's response to the pending stop, if the request
-    carried one). ``hitl`` says the caller can show a person a stop: a form needs it. The answer is the
-    agent's prose plus the deterministically rendered chart/table blocks; a form-fill reply is on the
-    state (``form_reply``). The caller snapshots the state, after recording a stop on it.
+    The run is recorded in ``db_session`` (None: it is not recorded), the conversation's earlier turns are
+    replayed as its message history, and its open form is continued with ``form_input`` (the human's response
+    to the pending stop, if the request carried one). ``hitl`` says the caller can show a person a stop: a form
+    needs it. The answer is the agent's prose plus the deterministically rendered chart/table blocks; a form-fill
+    reply is on the state (``form_reply``). The caller snapshots the state, after recording a stop on it.
 
     ``scratch`` is the conversation's scratch folder (see :mod:`orchestrator_agent.scratch`; its name is the
     conversation's id): the rows of the final tool round are saved there, and the answer names the files.
@@ -251,8 +251,9 @@ async def run_turn(
     """
     deps = new_deps(user_input=user_input)
     deps.state.run_id = run_id
-    db_session.add(AgentRunTable(run_id=run_id, thread_id=thread, agent_type=agent_type))
-    db_session.commit()
+    if db_session is not None:  # a backend without run records (the files of substrate mode) passes None
+        db_session.add(AgentRunTable(run_id=run_id, thread_id=thread, agent_type=agent_type))
+        db_session.commit()
 
     deps.state.hitl = hitl
     deps.state.form_fill = prior_state.form_fill if prior_state is not None else None

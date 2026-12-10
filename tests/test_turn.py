@@ -6,6 +6,7 @@ import asyncio
 import csv
 import os
 import re
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -20,7 +21,14 @@ from structlog.testing import capture_logs
 from orchestrator_agent.artifacts import QueryArtifact, RenderedBlock
 from orchestrator_agent.rendering.tables import aggregate_to_markdown
 from orchestrator_agent.scratch import SavedFile, file_line
-from orchestrator_agent.turn import ConversationLocks, RunIncompleteError, _run_model, _ToolRounds, request_key
+from orchestrator_agent.turn import (
+    ConversationLocks,
+    RunIncompleteError,
+    _run_model,
+    _ToolRounds,
+    request_key,
+    run_turn,
+)
 from tests.conftest import make_artifact_event, make_non_artifact_event, make_text_result_event, mock_event_stream
 
 
@@ -553,3 +561,42 @@ class TestToolRounds:
                     tool_rounds.result(part)
 
         assert [_label(part) for part in tool_rounds.final_results()] == expected
+
+
+class TestRunTurnRecordsItsRun:
+    """The run is recorded in the backend's session, when it has one."""
+
+    @staticmethod
+    async def _run(session: Any) -> str:
+        _, output = await run_turn(
+            _agent_streaming(),
+            session,
+            thread=CONVERSATION,
+            run_id=uuid.uuid4(),
+            agent_type="a2a",
+            prior_state=None,
+            user_input="q",
+            hitl=False,
+            form_input=None,
+            auth_token=None,
+        )
+        return output
+
+    @pytest.mark.asyncio
+    async def test_run_turn_without_a_session_records_no_run(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        row = MagicMock()
+        monkeypatch.setattr("orchestrator_agent.turn.AgentRunTable", row)
+
+        assert await self._run(None) == "The answer."
+
+        row.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_session_gets_the_run_row_and_a_commit(self) -> None:
+        session = MagicMock()
+
+        assert await self._run(session) == "The answer."
+
+        (row,) = (call.args[0] for call in session.add.call_args_list)
+        assert (row.thread_id, row.agent_type) == (CONVERSATION, "a2a")
+        session.commit.assert_called_once_with()
