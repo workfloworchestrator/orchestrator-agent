@@ -11,6 +11,7 @@ import os
 os.environ.setdefault("DATABASE_URI", "postgresql://test:test@localhost:5432/test")
 
 import asyncio
+import importlib.util
 import json
 import re
 import signal
@@ -44,6 +45,7 @@ from tests.substrate_fakes import (
     fake_controller,
     send_request,
     within,
+    yield_to_the_loop,
 )
 
 SESSION_ID = str(uuid4())
@@ -51,6 +53,14 @@ LOOPBACK = "127.0.0.1"
 REVISION = "c" * 64
 CARD = {"name": "wfo-search", "description": "Searches the orchestrator.", "version": "1.0.0"}
 RUNNING_AS_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
+HAS_UVLOOP = importlib.util.find_spec("uvloop") is not None
+
+
+def new_uvloop() -> asyncio.AbstractEventLoop:
+    import uvloop
+
+    loop: asyncio.AbstractEventLoop = uvloop.new_event_loop()
+    return loop
 
 
 def runtime_config(control_plane_url: str, overrides: dict[str, str] | None = None) -> dict[str, Any]:
@@ -90,12 +100,16 @@ class Recorder:
         self.events: list[str] = []
         self.callbacks: list[Callable[[], None]] = []
         self.drain_blocks = False
+        self.drain_cancels_itself = False
         self.drain_started = asyncio.Event()
         self.drain_cancelled = False
+        self.registration_error: Exception | None = None
 
     async def drain(self) -> None:
         self.events.append("drain")
         self.drain_started.set()
+        if self.drain_cancels_itself:
+            raise asyncio.CancelledError
         if not self.drain_blocks:
             return
         try:
@@ -106,7 +120,9 @@ class Recorder:
 
     @contextmanager
     def registrar(self, callback: Callable[[], None]) -> Iterator[None]:
-        """A fake ``on_second_sigterm``: the test fires ``callbacks`` itself."""
+        """A fake ``on_second_sigterm``: the test fires ``callbacks`` itself; ``registration_error`` fails entering."""
+        if self.registration_error is not None:
+            raise self.registration_error
         self.callbacks.append(callback)
         self.events.append("sigterm handler registered")
         try:
@@ -437,13 +453,86 @@ async def test_the_sigterm_registrar_calls_back_on_sigterm_and_restores_the_prev
     assert received == []
 
 
-async def test_the_sigterm_registrar_does_nothing_off_the_main_thread() -> None:
+@pytest.mark.parametrize(
+    "new_loop",
+    [
+        pytest.param(asyncio.new_event_loop, id="asyncio"),
+        pytest.param(new_uvloop, id="uvloop", marks=pytest.mark.skipif(not HAS_UVLOOP, reason="uvloop not installed")),
+    ],
+)
+async def test_the_sigterm_registrar_does_nothing_off_the_main_thread(
+    new_loop: Callable[[], asyncio.AbstractEventLoop],
+) -> None:
     original = signal.getsignal(signal.SIGTERM)
 
     async def register() -> None:
         with cancel_on_second_sigterm(lambda: None):
             pass
 
-    await asyncio.to_thread(asyncio.run, register())
+    def run_off_the_main_thread() -> None:
+        loop = new_loop()
+        try:
+            loop.run_until_complete(register())
+        finally:
+            loop.close()
+
+    await asyncio.to_thread(run_off_the_main_thread)
 
     assert signal.getsignal(signal.SIGTERM) is original
+
+
+async def test_the_sigterm_registrar_restores_the_previous_handler_when_removing_its_own_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = signal.getsignal(signal.SIGTERM)
+    loop = asyncio.get_running_loop()
+
+    def previous(signum: int, frame: object) -> None:
+        return None
+
+    def failing_remove(sig: int) -> bool:
+        raise RuntimeError("remove failed")
+
+    signal.signal(signal.SIGTERM, previous)
+    try:
+        monkeypatch.setattr(loop, "remove_signal_handler", failing_remove)
+        with pytest.raises(RuntimeError, match="remove failed"), cancel_on_second_sigterm(lambda: None):
+            pass
+        restored = signal.getsignal(signal.SIGTERM)
+    finally:
+        monkeypatch.undo()
+        loop.remove_signal_handler(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, original)
+
+    assert restored is previous
+
+
+async def test_a_failing_sigterm_registration_never_starts_the_drain_and_still_tears_down(
+    make_app: Callable[..., FastAPI], fake: FakeTaskStoreService, recorder: Recorder
+) -> None:
+    recorder.drain_blocks = True
+    recorder.registration_error = ValueError("cannot register")
+    app = make_app(on_second_sigterm=recorder.registrar)
+    lifespan = app.router.lifespan_context(app)
+    await lifespan.__aenter__()
+
+    with pytest.raises(ValueError, match="cannot register"):
+        await within(lifespan.__aexit__(None, None, None))
+    await yield_to_the_loop()
+
+    assert not recorder.drain_started.is_set()
+    assert recorder.events[-2:] == ["runtime exit", "client close"]
+
+
+async def test_a_drain_cancelled_by_anything_but_the_second_sigterm_is_not_absorbed(
+    make_app: Callable[..., FastAPI], fake: FakeTaskStoreService, recorder: Recorder
+) -> None:
+    recorder.drain_cancels_itself = True
+    app = make_app(on_second_sigterm=recorder.registrar)
+    lifespan = app.router.lifespan_context(app)
+    await lifespan.__aenter__()
+
+    with pytest.raises(asyncio.CancelledError):
+        await within(lifespan.__aexit__(None, None, None))
+
+    assert recorder.events[-4:] == ["drain", "sigterm handler removed", "runtime exit", "client close"]

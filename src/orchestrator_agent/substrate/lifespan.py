@@ -85,24 +85,28 @@ class LifespanOptions(TypedDict, total=False):
 def cancel_on_second_sigterm(callback: Callable[[], None]) -> Iterator[None]:
     """Run ``callback`` on SIGTERM while entered, then restore the handler SIGTERM had before.
 
-    The handler is the running loop's, which only the main thread of a Unix loop can install; elsewhere this logs a
-    warning and does nothing, so a second SIGTERM leaves the drain waiting.
+    The handler is the running loop's, which only the main thread of a Unix loop can install (asyncio raises
+    ``RuntimeError`` elsewhere, uvloop ``ValueError``, a loop without signal support ``NotImplementedError``); there
+    this logs a warning and does nothing, so a second SIGTERM leaves the drain waiting. The previous handler is
+    restored even when removing this one fails.
     """
     loop = asyncio.get_running_loop()
     previous = signal.getsignal(signal.SIGTERM)
     try:
         loop.add_signal_handler(signal.SIGTERM, callback)
-    except (NotImplementedError, RuntimeError) as error:
+    except (NotImplementedError, RuntimeError, ValueError) as error:
         logger.warning("a second SIGTERM cannot cancel the drain here", error=str(error))
         yield
         return
     try:
         yield
     finally:
-        loop.remove_signal_handler(signal.SIGTERM)
-        # None: the handler was not installed from Python, so the default the loop restores is the best there is.
-        if previous is not None:
-            signal.signal(signal.SIGTERM, previous)
+        try:
+            loop.remove_signal_handler(signal.SIGTERM)
+        finally:
+            # None: the handler was not installed from Python, so the default the loop restores is the best there is.
+            if previous is not None:
+                signal.signal(signal.SIGTERM, previous)
 
 
 def _probe_writable(directory: Path) -> None:
@@ -139,18 +143,27 @@ def _served_card(bootstrap: Bootstrap) -> a2a_pb2.AgentCard:
 
 
 async def _drain(runtime: SubstrateRuntime, on_second_sigterm: SigtermRegistrar) -> None:
-    """Wait for the drain; a second SIGTERM cancels it, a cancellation of this shutdown is passed on."""
-    drain = asyncio.create_task(runtime.drain_until_suspended())
+    """Wait for the drain; a second SIGTERM cancels it, a cancellation of this shutdown is passed on.
+
+    The drain starts only once the second-SIGTERM handler is in place, so a registration that fails never leaves a
+    drain running while the runtime is torn down under it.
+    """
+    drain: asyncio.Task[None] | None = None
+    second_sigterm = False
 
     def cancel_drain() -> None:
-        drain.cancel()
+        nonlocal second_sigterm
+        second_sigterm = True
+        if drain is not None:
+            drain.cancel()
 
     with on_second_sigterm(cancel_drain):
+        drain = asyncio.create_task(runtime.drain_until_suspended())
         try:
             await drain
         except asyncio.CancelledError:
             current = asyncio.current_task()
-            if current is not None and current.cancelling():
+            if not second_sigterm or (current is not None and current.cancelling()):
                 raise
             logger.warning("second SIGTERM: stopping without waiting to be suspended")
 
