@@ -124,6 +124,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}},enable=${{ startsWith(github.ref, 'refs/tags/') }}
 
       - name: Build and push Docker image
+        id: push
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -133,3 +134,23 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             UV_EXTRA_ARGS=${{ matrix.extra_args }}
+
+      # The Harness pins the image by digest; this prints the manifest with the digest just pushed, ready to apply.
+      - name: Summarise the image and the Harness manifest
+        if: matrix.variant == 'substrate'
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          image="${IMAGE,,}@${DIGEST}"
+          {
+            echo "### Substrate image"
+            echo
+            echo "\`${image}\`"
+            echo
+            echo "### Harness manifest (deploy/kagent/harness.yaml with this image)"
+            echo
+            echo '```yaml'
+            sed "s|REGISTRY/IMAGE@sha256:REPLACE_WITH_DIGEST|${image}|" deploy/kagent/harness.yaml
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
