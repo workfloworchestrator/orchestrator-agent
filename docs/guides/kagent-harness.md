@@ -139,11 +139,16 @@ does not. The one call made without a person is the check of Core's tool list at
 
 - **No tracing and no watchdog.** The Langfuse and OpenTelemetry tracing and the event-loop watchdog are set up by the
   standalone lifespan; substrate mode does not set them up, whatever `LANGFUSE_ENABLED`, `OTEL_ENABLED` and
-  `EVENT_LOOP_STALL_SECONDS` say.
+  `EVENT_LOOP_STALL_SECONDS` say. With `LANGFUSE_ENABLED` or `OTEL_ENABLED` set, startup logs one warning saying so.
 - **The form-fill HTTP client is not closed at shutdown.**
-- **One active turn per Session.** A send while a turn is running is refused with `session already has active work`.
-  Nothing is stored for the refused send, so the gateway may retry it. This replaces the standalone rules that a newer
-  request supersedes an older one.
+- **One active turn per Session.** A turn holds the Session from the moment its send is admitted until kagent has
+  settled it, after its memory was written; a send in that time, including one arriving at the same instant as the
+  turn's own, is refused with `session already has active work`. Nothing is stored for the refused send, so the
+  gateway may retry it. This replaces the standalone rules that a newer request supersedes an older one and that
+  parallel requests of one conversation merge their memory.
+- **A failed `SettleTask` after the memory was written** fails the call with the RPC's error while kagent keeps the
+  turn's final state saved but not settled; the memory on `/data` already holds that turn. The Session is free for the
+  next send.
 - **A client that disconnects does not cancel the run**, as in kagent's own runtime.
 - **Shutdown drains.** After SIGTERM the agent refuses new sends (`KAGENT_RUNTIME_DRAINING`), lets the running turn
   finish, and after `KAGENT_DRAIN_TIMEOUT` (kagent's default is 1200 s) aborts it with a failed task that says

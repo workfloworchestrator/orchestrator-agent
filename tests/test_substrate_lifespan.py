@@ -29,6 +29,7 @@ from a2a.types import a2a_pb2, a2a_pb2_grpc
 from fastapi import FastAPI
 from orchestrator.core.db import WrappedDatabase
 from pydantic import SecretStr
+from structlog.testing import capture_logs
 
 from orchestrator_agent.settings import agent_settings
 from orchestrator_agent.substrate import lifespan as lifespan_module
@@ -330,6 +331,35 @@ async def test_the_app_serves_a_turn_over_grpc_with_a_fake_controller(
     assert ("SettleTask", response.task.id, fake.tasks[response.task.id][1]) in fake.calls
     # The shutdown drained and asked to be suspended.
     assert fake.calls[-1] == ("ReportIdle",)
+
+
+@pytest.mark.parametrize(
+    ("langfuse", "otel", "warned"),
+    [
+        pytest.param(False, False, False, id="no-tracing-asked"),
+        pytest.param(True, False, True, id="langfuse"),
+        pytest.param(False, True, True, id="otel"),
+        pytest.param(True, True, True, id="both-one-warning"),
+    ],
+)
+async def test_startup_warns_once_that_tracing_is_not_set_up(
+    make_app: Callable[..., FastAPI],
+    fake: FakeTaskStoreService,
+    monkeypatch: pytest.MonkeyPatch,
+    langfuse: bool,
+    otel: bool,
+    warned: bool,
+) -> None:
+    monkeypatch.setattr(agent_settings, "LANGFUSE_ENABLED", langfuse)
+    monkeypatch.setattr(agent_settings, "OTEL_ENABLED", otel)
+    app = make_app()
+
+    with capture_logs() as logs:
+        async with app.router.lifespan_context(app):
+            pass
+
+    warnings = [log for log in logs if log["event"] == "tracing is not set up in substrate mode"]
+    assert [log["log_level"] for log in warnings] == (["warning"] if warned else [])
 
 
 async def test_the_extended_agent_card_is_served(make_app: Callable[..., FastAPI], fake: FakeTaskStoreService) -> None:

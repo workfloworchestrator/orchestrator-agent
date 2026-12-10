@@ -14,10 +14,14 @@
 """The FastAPI lifespan of a substrate runtime, and the app around it that serves only ``GET /health``.
 
 Startup checks the data directory, loads the bootstrap bundle ``KAGENT_BOOTSTRAP_JSON`` pins, and serves the agent's
-executor over A2A gRPC through a ``KAgentTaskStore`` on the controller; every failure fails startup. Shutdown is what
-uvicorn runs on SIGTERM: the runtime drains and keeps serving until the control plane suspends it (see
-:meth:`SubstrateRuntime.drain_until_suspended`). uvicorn handles a second SIGTERM only by setting ``force_exit``, which
-does not end a lifespan shutdown that is waiting, so while the drain waits a second SIGTERM cancels it here.
+executor over A2A gRPC through a ``KAgentTaskStore`` on the controller; every failure fails startup. Tracing is not set
+up in this mode: with ``LANGFUSE_ENABLED`` or ``OTEL_ENABLED`` set, startup logs one warning saying so.
+
+Shutdown is what uvicorn runs on SIGTERM: the runtime drains and keeps serving until the control plane suspends it (see
+:meth:`SubstrateRuntime.drain_until_suspended`). uvicorn (0.53) does nothing on a second SIGTERM: its handler only sets
+``should_exit`` again; only a second SIGINT sets ``force_exit``, and that skips a lifespan shutdown not yet started but
+does not end one that is waiting. So while the drain waits, a SIGTERM handler of this lifespan's own cancels it on a
+second SIGTERM.
 """
 
 from __future__ import annotations
@@ -66,6 +70,7 @@ BOOTSTRAP_ENV = "KAGENT_BOOTSTRAP_JSON"
 BOOTSTRAP_SUBDIRECTORY = Path("kagent", "bootstrap")
 # The runtime strings a session runtime cannot do without; the bootstrap loader leaves a missing one empty.
 REQUIRED_RUNTIME_FIELDS = ("control_plane_url", "name", "namespace")
+UNTRACED_WARNING = "tracing is not set up in substrate mode"
 
 # Builds the agent's executor from the bootstrap; it may be a coroutine function (startup checks are awaited).
 ExecutorFactory = Callable[[Bootstrap], AgentExecutor | Awaitable[AgentExecutor]]
@@ -135,6 +140,16 @@ async def _load_bootstrap(data_dir: Path) -> Bootstrap:
     return bootstrap
 
 
+def _warn_untraced() -> None:
+    """Say once that the tracing the settings ask for is a standalone-mode feature."""
+    if agent_settings.LANGFUSE_ENABLED or agent_settings.OTEL_ENABLED:
+        logger.warning(
+            UNTRACED_WARNING,
+            langfuse_enabled=agent_settings.LANGFUSE_ENABLED,
+            otel_enabled=agent_settings.OTEL_ENABLED,
+        )
+
+
 async def _build(build_executor: ExecutorFactory, bootstrap: Bootstrap) -> AgentExecutor:
     """The executor ``build_executor`` makes, awaited when the builder is asynchronous."""
     match build_executor(bootstrap):
@@ -197,6 +212,7 @@ def substrate_lifespan(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        _warn_untraced()
         data_dir = agent_settings.SUBSTRATE_DATA_DIR
         await _require_data_dir(data_dir)
         bootstrap = await _load_bootstrap(data_dir)

@@ -126,7 +126,7 @@ development setting.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `DATABASE_URI` | *(required)* | PostgreSQL connection URI for the WFO database |
+| `DATABASE_URI` | *(required in standalone mode)* | PostgreSQL connection URI for the WFO database. Unset in [substrate mode](docs/reference/configuration.md#substrate-mode), which does not use PostgreSQL |
 | `WFO_CORE_MCP_URL` | `http://localhost:8080/mcp` | URL of orchestrator-core's MCP server (serves the domain tools the agent calls) |
 | `WFO_CORE_API_URL` | *(derived)* | Base URL for relative form-option URLs and Core export downloads; when unset, uses the origin of `WFO_CORE_MCP_URL` |
 | `WFO_OPTIONS_HOSTS` | `[]` | JSON list of additional hosts allowed for form-option HTTP requests, including a port when present. These destinations receive the run's bearer token or fallback service token |

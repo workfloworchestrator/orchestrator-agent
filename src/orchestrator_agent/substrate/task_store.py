@@ -38,6 +38,11 @@ its execution lock and the ``*_KEY`` request-state entries below:
   is left, then reports idle (rule 7). The store's :class:`~orchestrator_agent.substrate.idle.IdleMonitor` counts the
   admitted work the drain waits for (a held reservation included), and reports a runtime that woke without work when
   idle reporting is enabled.
+
+A known gap, kept as it is: when ``SettleTask`` itself fails after the ``BEFORE_SETTLE_KEY`` hook committed the turn's
+memory, the call fails with the RPC's error and the control plane keeps the boundary saved but unsettled, while the
+memory on ``/data`` already holds the turn: memory is then ahead of a task kagent has not settled. The turn's
+reservation is released, so the session takes the next send.
 """
 
 from __future__ import annotations

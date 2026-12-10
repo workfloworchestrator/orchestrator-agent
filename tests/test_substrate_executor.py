@@ -420,6 +420,47 @@ async def test_a_drain_abort_ends_an_unfinished_run_as_failed_with_the_resend_me
     assert executor.cancelled is turn_cancelled
 
 
+@pytest.mark.parametrize(
+    "abort",
+    [
+        pytest.param(abort_and_cancel_the_turn, id="turn-cancelled"),
+        pytest.param(abort_and_let_the_turn_finish, id="turn-finished-after-the-abort"),
+    ],
+)
+async def test_a_drain_abort_commits_nothing_of_the_turn(
+    serve: Callable[[AgentExecutor], SubstrateRequestHandler],
+    store: KAgentTaskStore,
+    fake: FakeTaskStoreService,
+    abort: Callable[[KAgentTaskStore, asyncio.Event], Awaitable[None]],
+) -> None:
+    release, hooks = asyncio.Event(), []
+
+    async def commit() -> None:
+        hooks.append("commit")
+
+    async def discard() -> None:
+        hooks.append("discard")
+
+    async def script(context: RequestContext, events: EventQueue) -> None:
+        # The run staged its work and left its hooks; the drain aborts it before its boundary.
+        context.call_context.state.update({BEFORE_SETTLE_KEY: commit, ON_UNSETTLED_KEY: discard})
+        await events.enqueue_event(status(context, a2a_pb2.TASK_STATE_WORKING))
+        await release.wait()
+        await events.enqueue_event(status(context, a2a_pb2.TASK_STATE_COMPLETED))
+
+    executor = ScriptedExecutor(script)
+    sending = asyncio.create_task(send_unary(serve(executor), send_request()))
+    await within(executor.started.wait())
+    await within(fake.wait_for_call(lambda call: call[0] == "UpdateTask"))
+
+    await abort(store, release)
+    result = await within(sending)
+
+    assert result.status.state == a2a_pb2.TASK_STATE_FAILED
+    assert fake.calls[-1] == ("SettleTask", result.id, fake.tasks[result.id][1])
+    assert hooks == ["discard"]
+
+
 async def test_a_turn_that_starts_after_the_drain_aborted_never_runs(
     serve: Callable[[AgentExecutor], SubstrateRequestHandler], store: KAgentTaskStore, fake: FakeTaskStoreService
 ) -> None:
