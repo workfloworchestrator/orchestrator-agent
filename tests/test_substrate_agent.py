@@ -13,6 +13,7 @@ import os
 os.environ.setdefault("DATABASE_URI", "postgresql://test:test@localhost:5432/test")
 
 import asyncio
+import json
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
@@ -41,7 +42,7 @@ from orchestrator_agent.persistence import PostgresStateBackend, StatePersistenc
 from orchestrator_agent.security import AuthMiddleware
 from orchestrator_agent.settings import agent_settings
 from orchestrator_agent.settle_hook import BEFORE_SETTLE_KEY, ON_UNSETTLED_KEY, PERSISTED_KEY
-from orchestrator_agent.state import Reply, SearchState
+from orchestrator_agent.state import FormFillSession, Reply, SearchState
 from orchestrator_agent.substrate import lifespan as lifespan_module
 from orchestrator_agent.substrate import task_store as task_store_module
 from orchestrator_agent.substrate.bootstrap import RuntimeSettings
@@ -63,6 +64,7 @@ RUNTIME = RuntimeSettings(
     control_plane_url="http://controller:8083", gateway_url="http://gateway:8084", name="wfo", namespace="ns"
 )
 AUTHORIZED = (("authorization", f"Bearer {TOKEN}"),)
+FORM_WORKFLOW, FORM_QUESTION = "create_port", "Which subscription?"
 
 
 # --- the stubbed agent turn ----------------------------------------------------------------------------------------
@@ -86,8 +88,8 @@ class _Result:
 class StubAgent:
     """Answers each question with ``Answer to: <question>``; records what each run got, and can hang, fail or pause.
 
-    With ``pause`` the run ends with a form-fill reply that asks something, which the executor sends as an
-    ``input-required`` pause (through :class:`PausingTransport`).
+    With ``pause`` the run opens a form and ends with a form-fill reply that asks something, which the executor sends
+    as an ``input-required`` pause (through :class:`PausingTransport`). Each call records the form open when it started.
     """
 
     hang: asyncio.Event | None = None
@@ -98,14 +100,16 @@ class StubAgent:
 
     @asynccontextmanager
     async def run_stream_events(self, question: str, **kwargs: Any) -> AsyncIterator[Any]:
-        self.calls.append({"question": question, **kwargs})
+        form = kwargs["deps"].state.form_fill
+        self.calls.append({"question": question, "form_at_start": form.model_copy() if form else None, **kwargs})
         self.started.set()
         if self.hang is not None:
             await self.hang.wait()
         if self.error is not None:
             raise self.error
         if self.pause:
-            kwargs["deps"].state.form_reply = Reply(text="Which subscription?")
+            kwargs["deps"].state.form_fill = FormFillSession(workflow_key=FORM_WORKFLOW)
+            kwargs["deps"].state.form_reply = Reply(text=FORM_QUESTION)
         answer = f"Answer to: {question}"
         history = [
             *(kwargs.get("message_history") or []),
@@ -558,6 +562,43 @@ async def test_cancelling_a_running_turn_leaves_no_committed_state_and_no_staged
 
     assert "commit" not in faults.steps()
     assert not state_file(served.data_dir, "chat-1").exists()
+    assert staged_files(served.data_dir) == []
+
+
+# --- a form turn pauses as input-required, settles, and resumes on the same task -----------------------------------
+
+
+async def test_an_input_required_form_turn_settles_and_resumes_on_the_same_task(serve: Callable[..., Any]) -> None:
+    agent = StubAgent(pause=True)
+
+    async with serve(agent, transports=[PausingTransport()]) as served:
+        paused = await served.send("open a port", context_id="chat-1")
+        committed_at_the_pause = json.loads(state_file(served.data_dir, "chat-1").read_bytes())
+        agent.pause = False
+        answered = await served.send("subscription 42", context_id="chat-1", task_id=paused.task.id)
+        calls, requests = served.fake.calls, served.fake.requests
+
+    task_id = paused.task.id
+    assert paused.task.status.state == INPUT_REQUIRED
+    assert paused.task.status.message.parts[0].text == FORM_QUESTION
+    # The pause turn's memory was committed with the form open.
+    assert committed_at_the_pause["state"]["form_fill"]["workflow_key"] == FORM_WORKFLOW
+    # The answer resumed the same task, from that memory: the open form and the first exchange.
+    assert (answered.task.id, answered.task.status.state) == (task_id, COMPLETED)
+    assert served.created_task_ids() == [task_id]
+    assert agent.calls[1]["form_at_start"] == FormFillSession(workflow_key=FORM_WORKFLOW)
+    assert remembered(agent, 1) == ["open a port", "Answer to: open a port"]
+    # One settle per turn, each right after its boundary UpdateTask; each turn's commit (the hook the turn left on its
+    # own request, the follow-up's included) ran between the two.
+    settles = [index for index, call in enumerate(calls) if call[0] == "SettleTask"]
+    assert [calls[index] for index in settles] == [
+        ("SettleTask", task_id, calls[index - 1][2] + 1) for index in settles
+    ]
+    assert [(calls[index - 1][0], requests[index - 1].task.status.state) for index in settles] == [
+        ("UpdateTask", INPUT_REQUIRED),
+        ("UpdateTask", COMPLETED),
+    ]
+    assert [at for step, at in served.faults.log if step == "commit"] == settles
     assert staged_files(served.data_dir) == []
 
 
