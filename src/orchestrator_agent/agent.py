@@ -33,6 +33,7 @@ from orchestrator_agent.capabilities.hooks import build_capabilities
 from orchestrator_agent.capabilities.loader import load_system_prompt
 from orchestrator_agent.form_fill import FormFillCapability
 from orchestrator_agent.mcp_client import build_core_toolset
+from orchestrator_agent.relations import build_relations_toolset
 from orchestrator_agent.state import SearchState
 
 if TYPE_CHECKING:
@@ -77,7 +78,7 @@ def build_agent(
         deps_type=StateDeps[SearchState],
         output_type=[str, DeferredToolRequests],
         instructions=load_system_prompt(),
-        toolsets=[core_toolset],
+        toolsets=[core_toolset, build_relations_toolset()],
         capabilities=capabilities,
         retries=2,
     )

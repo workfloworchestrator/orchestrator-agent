@@ -2183,11 +2183,17 @@ dependencies = [
 langfuse = [
     { name = "langfuse" },
 ]
+otel = [
+    { name = "opentelemetry-exporter-otlp-proto-http" },
+    { name = "opentelemetry-sdk" },
+]
 
 [package.dev-dependencies]
 dev = [
     { name = "httpx" },
     { name = "mypy" },
+    { name = "opentelemetry-exporter-otlp-proto-http" },
+    { name = "opentelemetry-sdk" },
     { name = "pre-commit" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -2209,6 +2215,8 @@ requires-dist = [
     { name = "langfuse", marker = "extra == 'langfuse'", specifier = ">=3.0.0" },
     { name = "mcp", specifier = ">=1.28.1,<2" },
     { name = "oauth2-lib", specifier = ">=3,<4" },
+    { name = "opentelemetry-exporter-otlp-proto-http", marker = "extra == 'otel'", specifier = ">=1.30" },
+    { name = "opentelemetry-sdk", marker = "extra == 'otel'", specifier = ">=1.30" },
     { name = "orchestrator-core", url = "https://github.com/workfloworchestrator/orchestrator-core/archive/079668314b7a8d92e0eb97b62cffde3bad93714c.tar.gz" },
     { name = "pydantic-ai-slim", extras = ["mcp"], specifier = ">=2.60,<3" },
     { name = "pydantic-forms", specifier = ">=2.10.1" },
@@ -2216,12 +2224,14 @@ requires-dist = [
     { name = "structlog", specifier = ">=24.0.0" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30.0" },
 ]
-provides-extras = ["langfuse"]
+provides-extras = ["langfuse", "otel"]
 
 [package.metadata.requires-dev]
 dev = [
     { name = "httpx", specifier = ">=0.27" },
     { name = "mypy", specifier = ">=1.9" },
+    { name = "opentelemetry-exporter-otlp-proto-http", specifier = ">=1.30" },
+    { name = "opentelemetry-sdk", specifier = ">=1.30" },
     { name = "pre-commit", specifier = ">=4.2.0" },
     { name = "pytest", specifier = ">=9.0.3" },
     { name = "pytest-asyncio", specifier = ">=0.24" },
@@ -2762,16 +2772,16 @@ wheels = [
 
 [[package]]
 name = "pydantic-forms"
-version = "2.10.1"
+version = "2.10.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "more-itertools" },
     { name = "pydantic", extra = ["email"] },
     { name = "pydantic-i18n" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ab/79/3fc567fd93fd6e2338a71b9955da462345e57c518d47cc1cd81324024789/pydantic_forms-2.10.1.tar.gz", hash = "sha256:b563a49d9ccb12845dbbc82fb0ec4acd12361627039e843130d64fec3ff85a8b", size = 70705, upload-time = "2026-11-20T12:50:16.556Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ef/32/ccc32e0ef480d1d97957f3a5e5beb6f6a1e341c1a378172cbbe71c36cffe/pydantic_forms-2.10.2.tar.gz", hash = "sha256:614cbdae4f380cd68480c8442e07a2b467cdeb747fc3ec29ff508674b1f792ed", size = 70552, upload-time = "2026-12-04T08:04:08.491Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/2b/fa/323cae3e2d46d21f98dabe53df047df7706849a8032cc7d880ecfc96aa0a/pydantic_forms-2.10.1-py3-none-any.whl", hash = "sha256:61599613a480ad960051bfd65554c8932244052db93c295a8d9c255c1c959405", size = 63589, upload-time = "2026-11-20T12:50:15.202Z" },
+    { url = "https://files.pythonhosted.org/packages/b6/d1/cedab44b1365da9653b85895ac9f69699aa282c769b9c7e16f8df19ab62e/pydantic_forms-2.10.2-py3-none-any.whl", hash = "sha256:af1d37e45b11dbd32ff87d83626bf17923afbe74a57a70b5eba092e9e5ce1de9", size = 63341, upload-time = "2026-12-04T08:04:07.321Z" },
 ]
 
 [[package]]

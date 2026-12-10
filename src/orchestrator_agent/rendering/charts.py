@@ -13,12 +13,12 @@
 
 """Deterministic Mermaid rendering for aggregate results.
 
-A grouped aggregation is always a distribution, so it should always be charted — but
-prompt-driven rendering is unreliable (the model tables some results and charts others).
-This module builds the ```mermaid block straight from the ``aggregate`` tool result instead,
-using core's own ``visualization`` hint to pick the diagram type. Adapters inject the result
-into the answer when the model didn't already include a chart, so charting is guaranteed for
-every text-only client (kagent, native LibreChat) regardless of model behaviour.
+Prompt-driven rendering is unreliable (the model tables some results and charts others), so
+this module builds the ```mermaid block straight from the ``aggregate`` tool result instead,
+using core's own ``visualization`` hint to pick the diagram type. A grouped aggregation is only
+charted when the call asked for one (core's ``visualization_type`` argument); otherwise it is a
+Markdown table (``tables.aggregate_to_markdown``). Adapters inject whichever block was built into
+the answer, so text-only clients (kagent, native LibreChat) get it regardless of model behaviour.
 
 The chart is first read as data (``aggregate_to_chart``: a ``ChartData`` a client such as the popup draws
 itself) from the ``AggregateToolResponse`` JSON shape: ``{visualization: str, results: [{group_values:
@@ -32,6 +32,9 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from orchestrator_agent.artifacts import ChartData, ChartPoint
+
+# Core names the running total of an aggregation after it: ``count`` -> ``count_cumulative``.
+CUMULATIVE_SUFFIX = "_cumulative"
 
 
 def aggregate_to_mermaid(payload: Any) -> str | None:
@@ -99,15 +102,22 @@ def _label(group_values: dict[str, Any]) -> str:
 
 
 def _pick_aggregation(aggregations: dict[str, Any]) -> tuple[str, float | int] | None:
-    """The ``(metric_name, value)`` to plot — the sole aggregation, else a count, else the first."""
-    if not aggregations:
+    """The ``(metric_name, value)`` to plot — a running total, else the sole aggregation, else a count, else the first.
+
+    A call with ``cumulative=True`` makes core return each aggregation twice: per bucket (``count``) and as a
+    running total (``count_cumulative``). Only a request for running totals produces the latter, so when it is there
+    it is the series to draw — plotting the per-bucket column would show what each period added, not the total so far.
+    """
+    candidates = {key: value for key, value in aggregations.items() if is_cumulative(key)} or aggregations
+    if not candidates:
         return None
-    if len(aggregations) == 1:
-        return next(iter(aggregations.items()))
-    for key, value in aggregations.items():
-        if key.lower().startswith("count"):
-            return key, value
-    return next(iter(aggregations.items()))
+    first = next(iter(candidates.items()))
+    return next(((key, value) for key, value in candidates.items() if key.lower().startswith("count")), first)
+
+
+def is_cumulative(name: str) -> bool:
+    """Whether an aggregation column is the running total core adds (``<alias>_cumulative``) for ``cumulative=True``."""
+    return name.lower().endswith(CUMULATIVE_SUFFIX)
 
 
 def _group_key_names(rows: list[Any]) -> str:
@@ -153,4 +163,4 @@ def _xychart(title: str, metric: str, pairs: list[tuple[str, float | int]], seri
     return "\n".join(lines)
 
 
-__all__ = ["aggregate_to_chart", "aggregate_to_mermaid", "chart_to_mermaid"]
+__all__ = ["CUMULATIVE_SUFFIX", "aggregate_to_chart", "aggregate_to_mermaid", "chart_to_mermaid", "is_cumulative"]

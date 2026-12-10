@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
@@ -21,6 +21,7 @@ from a2a.server.agent_execution import RequestContext
 from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueueLegacy
 from a2a.types import (
+    GetTaskRequest,
     Message,
     Part,
     Role,
@@ -31,13 +32,16 @@ from a2a.types import (
 )
 from ag_ui.core import RunAgentInput, ToolCallResultEvent, UserMessage
 from google.protobuf import json_format
-from pydantic_ai.messages import ToolReturnPart
+from pydantic_ai.exceptions import UnexpectedModelBehavior
+from pydantic_ai.messages import FunctionToolCallEvent, ToolCallPart, ToolReturnPart
+from structlog.testing import capture_logs
 
 from orchestrator_agent.adapters.a2a import A2A_SKILLS, NO_RESULTS, A2AAdapter, WFOAgentExecutor
 from orchestrator_agent.adapters.ag_ui import AGUIEventStream, AGUIWorker, _AGUIAdapter
 from orchestrator_agent.adapters.mcp import MCPApp, MCPWorker
-from orchestrator_agent.artifacts import ExportArtifact, QueryArtifact
+from orchestrator_agent.artifacts import ExportArtifact, QueryArtifact, RenderedBlock
 from orchestrator_agent.persistence import StoredThread
+from orchestrator_agent.settings import agent_settings
 from orchestrator_agent.state import FormFillSession, SearchState
 
 from .conftest import (
@@ -46,6 +50,7 @@ from .conftest import (
     make_text_result_event,
     minimal_run_input,
     mock_event_stream,
+    stub_a2a_persistence,
 )
 
 SAMPLE_ARTIFACT = QueryArtifact(
@@ -149,9 +154,7 @@ class TestWFOAgentExecutor:
         load_state -> None, snapshot -> no-op.
         """
         with patch("orchestrator_agent.adapters.a2a.adapter.PostgresStatePersistence") as mock_cls:
-            instance = mock_cls.return_value
-            instance.load_state = AsyncMock(return_value=None)
-            instance.snapshot = AsyncMock()
+            stub_a2a_persistence(mock_cls)
             yield
 
     @pytest.mark.asyncio
@@ -210,14 +213,14 @@ class TestWFOAgentExecutor:
         prior = SearchState(form_fill=session)
         agent = _agent_mock(lambda: mock_event_stream(make_text_result_event("Started")))
         with patch("orchestrator_agent.adapters.a2a.adapter.PostgresStatePersistence") as mock_cls:
-            mock_cls.return_value.load_state = AsyncMock(return_value=prior)
-            mock_cls.return_value.snapshot = AsyncMock()
+            stub_a2a_persistence(mock_cls, prior)
             await WFOAgentExecutor(agent).execute(_make_request_context("yes, go ahead"), EventQueueLegacy())
 
             _args, kwargs = agent._last_call
             assert kwargs["deps"].state.form_fill == session
             # The snapshot at the end of the turn carries the (same) state object onward.
-            mock_cls.return_value.snapshot.assert_awaited_once_with(kwargs["deps"].state)
+            mock_cls.return_value.save_turn.assert_awaited_once()
+            assert mock_cls.return_value.save_turn.await_args.args[0] is kwargs["deps"].state
 
     @pytest.mark.asyncio
     @patch("orchestrator.core.db.db")
@@ -227,8 +230,7 @@ class TestWFOAgentExecutor:
         seen = []
         agent = _agent_doing(lambda state: seen.append(state.form_fill), text="ok")
         with patch("orchestrator_agent.adapters.a2a.adapter.PostgresStatePersistence") as mock_cls:
-            mock_cls.return_value.load_state = AsyncMock(return_value=SearchState(form_fill=open_form))
-            mock_cls.return_value.snapshot = AsyncMock()
+            stub_a2a_persistence(mock_cls, SearchState(form_fill=open_form))
             msg = Message(role=Role.ROLE_USER, parts=[Part(text="continue")], message_id=str(uuid.uuid4()))
             ctx = RequestContext(
                 call_context=ServerCallContext(),
@@ -261,8 +263,7 @@ class TestWFOAgentExecutor:
         """
         agent = _agent_mock(lambda: mock_event_stream(make_text_result_event("ok")))
         with patch("orchestrator_agent.adapters.a2a.adapter.PostgresStatePersistence") as mock_cls:
-            mock_cls.return_value.load_state = AsyncMock(return_value=None)
-            mock_cls.return_value.snapshot = AsyncMock()
+            stub_a2a_persistence(mock_cls)
             msg = Message(role=Role.ROLE_USER, parts=[Part(text="hi")], message_id=str(uuid.uuid4()))
             ctx = RequestContext(
                 call_context=ServerCallContext(state={"headers": headers}),
@@ -274,6 +275,56 @@ class TestWFOAgentExecutor:
             await executor.execute(ctx, EventQueueLegacy())
             assert mock_cls.call_args.kwargs["thread_id"] == expected
             assert not executor._locks  # the per-conversation lock is released
+
+    @pytest.mark.asyncio
+    @patch("orchestrator.core.db.db")
+    @pytest.mark.parametrize(
+        "scratch_on, source, folder",
+        [
+            pytest.param(True, {"x-kagent-source": "agent"}, True, id="an-agent-calls: the conversation's folder"),
+            pytest.param(True, {}, False, id="no-source-header (a person chatting): no folder"),
+            pytest.param(True, {"x-kagent-source": "user"}, False, id="another-source: no folder"),
+            pytest.param(True, {"x-kagent-source": "Agent"}, False, id="the-value-is-exactly-agent: no folder"),
+            pytest.param(False, {"x-kagent-source": "agent"}, False, id="scratch-dir-unset: no folder"),
+        ],
+    )
+    async def test_a2a_passes_the_conversation_folder_to_agents_only(
+        self, _mock_db, tmp_path, monkeypatch, scratch_on, source, folder
+    ):
+        conversation = str(uuid.uuid4())
+        monkeypatch.setattr(
+            "orchestrator_agent.adapters.a2a.adapter.agent_settings.SCRATCH_DIR", tmp_path if scratch_on else None
+        )
+        msg = Message(role=Role.ROLE_USER, parts=[Part(text="hi")], message_id=str(uuid.uuid4()))
+        ctx = RequestContext(
+            call_context=ServerCallContext(state={"headers": {"x-kagent-root-context-id": conversation} | source}),
+            request=SendMessageRequest(message=msg),
+            context_id="ctx-1",
+        )
+        with patch(
+            "orchestrator_agent.adapters.a2a.adapter.run_turn", AsyncMock(return_value=(SearchState(), "ok"))
+        ) as run_turn:
+            await WFOAgentExecutor(MagicMock()).execute(ctx, EventQueueLegacy())
+
+        run_turn.assert_awaited_once()
+        assert run_turn.await_args.kwargs["scratch"] == (tmp_path / conversation if folder else None)
+
+    @pytest.mark.asyncio
+    @patch("orchestrator.core.db.db")
+    async def test_a2a_without_call_headers_passes_no_folder(self, _mock_db, tmp_path, monkeypatch):
+        monkeypatch.setattr("orchestrator_agent.adapters.a2a.adapter.agent_settings.SCRATCH_DIR", tmp_path)
+        msg = Message(role=Role.ROLE_USER, parts=[Part(text="hi")], message_id=str(uuid.uuid4()))
+        ctx = RequestContext(
+            call_context=ServerCallContext(state={}),
+            request=SendMessageRequest(message=msg),
+            context_id=str(uuid.uuid4()),
+        )
+        with patch(
+            "orchestrator_agent.adapters.a2a.adapter.run_turn", AsyncMock(return_value=(SearchState(), "ok"))
+        ) as run_turn:
+            await WFOAgentExecutor(MagicMock()).execute(ctx, EventQueueLegacy())
+
+        assert run_turn.await_args.kwargs["scratch"] is None
 
     @pytest.mark.asyncio
     @patch("orchestrator.core.db.db")
@@ -354,6 +405,289 @@ class TestWFOAgentExecutor:
         assert events[0].status.state == TaskState.TASK_STATE_CANCELED
 
 
+def _context_of(conversation: str, user_text: str = "show subscriptions") -> RequestContext:
+    """A request of ``conversation``: the A2A context a caller names."""
+    msg = Message(
+        role=Role.ROLE_USER, parts=[Part(text=user_text)], message_id=str(uuid.uuid4()), context_id=conversation
+    )
+    return RequestContext(call_context=ServerCallContext(), request=SendMessageRequest(message=msg))
+
+
+class _ScriptedAgent(MagicMock):
+    """An agent whose n-th run does what ``runs[n]`` says (the last one repeats): events, then a failure or a hang.
+
+    ``started`` is set when a run begins and ``cancelled`` when a run is cancelled (a hang is the model step that
+    takes minutes).
+    """
+
+    def __init__(self, *runs: dict[str, Any]) -> None:
+        super().__init__()
+        self.runs, self.calls = runs, 0
+        self.started, self.cancelled = asyncio.Event(), asyncio.Event()
+        self.run_stream_events = MagicMock(side_effect=self._run)
+
+    @asynccontextmanager
+    async def _run(self, *args: Any, **kwargs: Any):
+        script = self.runs[min(self.calls, len(self.runs) - 1)]
+        self.calls += 1
+
+        async def stream():
+            self.started.set()
+            for event in script.get("events", ()):
+                yield event
+            if (failure := script.get("then")) is not None:
+                raise failure
+            if script.get("hang"):
+                try:
+                    await asyncio.sleep(3600)
+                except asyncio.CancelledError:
+                    self.cancelled.set()
+                    raise
+            else:
+                yield make_text_result_event(script.get("text", "Done"))
+
+        yield stream()
+
+
+def _table_event() -> list[Any]:
+    """A tool round whose query found a table: a call, then its result with the rendered block."""
+    artifact = QueryArtifact(
+        description="found",
+        query_id="q-1",
+        total_results=3,
+        rendered_block=RenderedBlock(type="markdown", content="| a |\n| - |\n| 1 |"),
+    )
+    return [
+        FunctionToolCallEvent(part=ToolCallPart(tool_name="aggregate", args={})),
+        make_artifact_event("aggregate", artifact),
+    ]
+
+
+def _states(events: list[Any]) -> list[TaskState]:
+    return [e.status.state for e in events if isinstance(e, TaskStatusUpdateEvent)]
+
+
+def _final_text(events: list[Any]) -> str:
+    return next(e for e in reversed(events) if isinstance(e, TaskStatusUpdateEvent)).status.message.parts[0].text
+
+
+class TestWFOAgentExecutorCancellation:
+    @pytest.fixture(autouse=True)
+    def _stub_persistence(self):
+        with patch("orchestrator_agent.adapters.a2a.adapter.PostgresStatePersistence") as mock_cls:
+            stub_a2a_persistence(mock_cls)
+            yield
+
+    @pytest.mark.parametrize(
+        ("newer_conversation", "older_is_cancelled"),
+        [
+            pytest.param("chat-1", True, id="same-conversation-latest-wins"),
+            pytest.param("chat-2", False, id="other-conversation-keeps-running"),
+        ],
+    )
+    @pytest.mark.asyncio
+    @patch("orchestrator.core.db.db")
+    async def test_a_newer_request_cancels_the_running_one_of_its_conversation(
+        self, _mock_db, newer_conversation: str, older_is_cancelled: bool
+    ):
+        agent = _ScriptedAgent({"hang": True}, {"text": "Newer answer"})
+        ex = WFOAgentExecutor(agent)
+        older_queue, newer_queue = EventQueueLegacy(), EventQueueLegacy()
+        older = asyncio.create_task(ex.execute(_context_of("chat-1"), older_queue))
+        await asyncio.wait_for(agent.started.wait(), timeout=1)
+
+        with capture_logs() as logs:
+            await asyncio.wait_for(
+                ex.execute(_context_of(newer_conversation), newer_queue), timeout=1
+            )  # no waiting for it
+            await asyncio.sleep(0)
+
+        assert older.cancelled() is older_is_cancelled
+        assert _states(await _collect_events(newer_queue))[-1] == TaskState.TASK_STATE_COMPLETED
+        older_events = await _collect_events(older_queue)
+        assert (TaskState.TASK_STATE_CANCELED in _states(older_events)) is older_is_cancelled
+        assert any(e["event"] == "A2A execute: Task cancelled" for e in logs) is older_is_cancelled
+        older.cancel()
+        await asyncio.gather(older, return_exceptions=True)
+        assert not ex._running and not ex._cancel_requested
+
+    @pytest.mark.parametrize(
+        ("older_text", "newer_text", "older_is_cancelled"),
+        [
+            pytest.param("aggregate X", "aggregate X", True, id="retry-supersedes"),
+            pytest.param("aggregate  X ", "aggregate\nX", True, id="retry-with-other-whitespace-supersedes"),
+            pytest.param("aggregate X", "fetch subscription Y", False, id="parallel-different-request-runs-alongside"),
+        ],
+    )
+    @pytest.mark.asyncio
+    @patch("orchestrator.core.db.db")
+    async def test_only_a_retry_cancels_the_running_request_of_its_conversation(
+        self, _mock_db, older_text: str, newer_text: str, older_is_cancelled: bool
+    ):
+        agent = _ScriptedAgent({"hang": True}, {"text": "Newer answer"})
+        ex = WFOAgentExecutor(agent)
+        older_queue, newer_queue = EventQueueLegacy(), EventQueueLegacy()
+        older = asyncio.create_task(ex.execute(_context_of("chat-1", older_text), older_queue))
+        await asyncio.wait_for(agent.started.wait(), timeout=1)
+        newer = asyncio.create_task(ex.execute(_context_of("chat-1", newer_text), newer_queue))
+        await asyncio.sleep(0.05)
+
+        assert older.cancelled() is older_is_cancelled
+        assert newer.done()  # a retry replaces the running one; another request does not wait for it either
+        assert agent.calls == 2
+        assert _states(await _collect_events(newer_queue))[-1] == TaskState.TASK_STATE_COMPLETED
+        if not older_is_cancelled:
+            assert not older.done()  # the other request is still running, untouched
+            older.cancel()
+            await asyncio.gather(older, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    @patch("orchestrator.core.db.db")
+    async def test_cancelling_a_task_stops_its_run_and_ends_it_as_canceled_once(self, _mock_db):
+        """The SDK's order: the executor's ``cancel`` first, then the cancellation of the run."""
+        agent = _ScriptedAgent({"hang": True})
+        ex, queue, ctx = WFOAgentExecutor(agent), EventQueueLegacy(), _context_of("chat-1")
+        run = asyncio.create_task(ex.execute(ctx, queue))
+        await asyncio.wait_for(agent.started.wait(), timeout=1)
+
+        await ex.cancel(ctx, queue)
+        run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+
+        assert agent.cancelled.is_set()  # the model call was cancelled, not left running
+        assert _states(await _collect_events(queue)).count(TaskState.TASK_STATE_CANCELED) == 1
+        assert not ex._running and not ex._cancel_requested
+
+    @pytest.mark.parametrize(
+        ("script", "expected_state", "expected_text"),
+        [
+            pytest.param(
+                {"events": _table_event(), "hang": True},
+                TaskState.TASK_STATE_COMPLETED,
+                "Incomplete result: the run stopped because the time limit of 0.05 seconds was reached",
+                id="deadline-with-results",
+            ),
+            pytest.param(
+                {"events": _table_event(), "then": UnexpectedModelBehavior("Exceeded maximum retries")},
+                TaskState.TASK_STATE_COMPLETED,
+                "Incomplete result: the run stopped because the model returned no usable answer",
+                id="empty-model-output-with-results",
+            ),
+            pytest.param(
+                {"hang": True},
+                TaskState.TASK_STATE_FAILED,
+                "Task failed: the time limit of 0.05 seconds was reached, and no results were gathered.",
+                id="deadline-without-results",
+            ),
+            pytest.param(
+                {"then": UnexpectedModelBehavior("Exceeded maximum retries")},
+                TaskState.TASK_STATE_FAILED,
+                "Task failed: the model returned no usable answer, and no results were gathered.",
+                id="empty-model-output-without-results",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    @patch("orchestrator.core.db.db")
+    async def test_a_run_that_ends_early_returns_what_it_gathered(
+        self, _mock_db, monkeypatch, script: dict[str, Any], expected_state: TaskState, expected_text: str
+    ):
+        monkeypatch.setattr(agent_settings, "A2A_TASK_DEADLINE_SECONDS", 0.05)
+        ex, queue = WFOAgentExecutor(_ScriptedAgent(script)), EventQueueLegacy()
+
+        await asyncio.wait_for(ex.execute(_context_of("chat-1"), queue), timeout=2)
+
+        events = await _collect_events(queue)
+        assert _states(events)[-1] == expected_state
+        assert _final_text(events).startswith(expected_text)
+        if expected_state == TaskState.TASK_STATE_COMPLETED:
+            assert _final_text(events).endswith("| a |\n| - |\n| 1 |")
+            assert any(isinstance(e, TaskArtifactUpdateEvent) for e in events)  # sent as it was found
+
+    @pytest.mark.parametrize(
+        ("deadline", "expected_run_deadline"),
+        [pytest.param(540.0, 540.0, id="default"), pytest.param(0.0, None, id="zero-turns-it-off")],
+    )
+    @pytest.mark.asyncio
+    @patch("orchestrator.core.db.db")
+    async def test_the_deadline_comes_from_the_settings(self, _mock_db, monkeypatch, deadline, expected_run_deadline):
+        monkeypatch.setattr(agent_settings, "A2A_TASK_DEADLINE_SECONDS", deadline)
+        with patch("orchestrator_agent.adapters.a2a.adapter.run_turn", new_callable=AsyncMock) as run_turn:
+            run_turn.return_value = (SearchState(user_input="q"), "Done")
+            await WFOAgentExecutor(MagicMock()).execute(_make_request_context(), EventQueueLegacy())
+        assert run_turn.call_args.kwargs["deadline"] == expected_run_deadline
+
+    @pytest.mark.asyncio
+    @patch("orchestrator.core.db.db")
+    async def test_the_memory_of_the_conversation_survives_a_run_that_ends_early(self, _mock_db, monkeypatch):
+        monkeypatch.setattr(agent_settings, "A2A_TASK_DEADLINE_SECONDS", 0.05)
+        history = [{"kind": "request", "parts": []}]
+        with patch("orchestrator_agent.adapters.a2a.adapter.PostgresStatePersistence") as persistence:
+            stub_a2a_persistence(persistence, SearchState(user_input="earlier", message_history=history))
+            ex = WFOAgentExecutor(_ScriptedAgent({"events": _table_event(), "hang": True}))
+            await ex.execute(_context_of("chat-1"), EventQueueLegacy())
+
+        assert persistence.return_value.save_turn.call_args.args[0].message_history == history
+
+
+class TestClientDisconnect:
+    """A client that goes away before the answer takes its task with it (a streaming request shows the disconnect)."""
+
+    @pytest.fixture(autouse=True)
+    def _stub_persistence(self):
+        with patch("orchestrator_agent.adapters.a2a.adapter.PostgresStatePersistence") as mock_cls:
+            stub_a2a_persistence(mock_cls)
+            yield
+
+    @staticmethod
+    def _request(user_text: str = "show subscriptions") -> SendMessageRequest:
+        msg = Message(role=Role.ROLE_USER, parts=[Part(text=user_text)], message_id=str(uuid.uuid4()))
+        return SendMessageRequest(message=msg)
+
+    @pytest.mark.parametrize("how", ["aclose", "cancel"])
+    @pytest.mark.asyncio
+    @patch("orchestrator.core.db.db")
+    async def test_the_run_is_cancelled_and_the_task_ends_canceled(self, _mock_db, how: str):
+        agent = _ScriptedAgent({"hang": True})
+        handler = A2AAdapter(agent, url="http://localhost:8080/").request_handler
+        call = ServerCallContext()
+        stream = handler.on_message_send_stream(self._request(), call)
+        first = await asyncio.wait_for(stream.__anext__(), timeout=1)  # the task, announced
+        task_id = first.id
+        await asyncio.wait_for(agent.started.wait(), timeout=1)
+
+        with capture_logs() as logs:
+            match how:
+                case "aclose":  # the SSE response is closed
+                    await stream.aclose()
+                case "cancel":  # the request task is cancelled while it waits for the next event
+                    with suppress(TimeoutError, StopAsyncIteration):
+                        while True:
+                            await asyncio.wait_for(stream.__anext__(), timeout=0.1)
+            await asyncio.wait_for(agent.cancelled.wait(), timeout=2)  # the model call is stopped
+            await asyncio.wait_for(asyncio.gather(*handler._cancellations), timeout=2)
+
+        assert any(e["event"].startswith("A2A client left before the answer") for e in logs)
+        task = await handler.on_get_task(GetTaskRequest(id=task_id), call)
+        assert task is not None and task.status.state == TaskState.TASK_STATE_CANCELED
+
+    @pytest.mark.asyncio
+    @patch("orchestrator.core.db.db")
+    async def test_a_stream_that_ends_normally_cancels_nothing(self, _mock_db):
+        agent = _ScriptedAgent({"text": "Done"})
+        handler = A2AAdapter(agent, url="http://localhost:8080/").request_handler
+        call = ServerCallContext()
+
+        events = [e async for e in handler.on_message_send_stream(self._request(), call)]
+        with capture_logs() as logs:
+            await asyncio.gather(*handler._cancellations)
+
+        assert not any(e["event"].startswith("A2A client left") for e in logs)
+        assert any(
+            isinstance(e, TaskStatusUpdateEvent) and e.status.state == TaskState.TASK_STATE_COMPLETED for e in events
+        )
+
+
 class TestA2AEndpoint:
     """HTTP-level tests for the A2A adapter via a2a-sdk."""
 
@@ -364,9 +698,7 @@ class TestA2AEndpoint:
         load_state -> None, snapshot -> no-op.
         """
         with patch("orchestrator_agent.adapters.a2a.adapter.PostgresStatePersistence") as mock_cls:
-            instance = mock_cls.return_value
-            instance.load_state = AsyncMock(return_value=None)
-            instance.snapshot = AsyncMock()
+            stub_a2a_persistence(mock_cls)
             yield
 
     @pytest.fixture
@@ -462,8 +794,7 @@ class TestA2AEndpoint:
         }
         transport = httpx.ASGITransport(app=a2a_app.app)
         with patch("orchestrator_agent.adapters.a2a.adapter.PostgresStatePersistence") as mock_cls:
-            mock_cls.return_value.load_state = AsyncMock(return_value=None)
-            mock_cls.return_value.snapshot = AsyncMock()
+            stub_a2a_persistence(mock_cls)
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
                 resp = await client.post("/", json=request)
         task = resp.json()["result"]

@@ -76,6 +76,7 @@ from orchestrator_agent.artifacts import ToolArtifact
 from orchestrator_agent.form_fill import session as fs
 from orchestrator_agent.form_fill.start import NOT_APPROVED, REJECTED, pending_start
 from orchestrator_agent.mcp_client import bind_outbound_token
+from orchestrator_agent.offload import off_loop
 from orchestrator_agent.persistence import PostgresStatePersistence, StoredThread, dump_messages, load_messages
 from orchestrator_agent.state import SearchState
 
@@ -178,7 +179,7 @@ class AGUIEventStream(_BaseAGUIEventStream[Any, Any]):
     async def handle_run_result(self, event: AgentRunResultEvent) -> AsyncIterator[BaseEvent]:
         # The conversation so far, with this run's messages: the thread's memory, replayed on the next run.
         if (state := self._state) is not None:
-            state.message_history = dump_messages(event.result.all_messages())
+            state.message_history = await off_loop(dump_messages, event.result.all_messages())
         async for agui_event in super().handle_run_result(event):
             yield agui_event
 
@@ -238,7 +239,7 @@ class AGUIWorker:
             db_session.commit()
             logger.debug("Created new agent run", run_id=str(run_id), thread_id=thread_id)
 
-        history = load_messages(state.message_history)
+        history = await off_loop(load_messages, state.message_history)
         waiting = pending_start(history or [])
         if run_input.resume and waiting is None and not said:
             # An answer to a start that is not waiting (the form closed), and nothing else: say so, run nothing.

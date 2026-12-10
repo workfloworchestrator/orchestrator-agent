@@ -45,6 +45,9 @@ from pydantic_ai import Agent
 
 Agent.instrument_all()
 
+from orchestrator_agent.agent import WFOAgent, build_agent, new_deps
+from orchestrator_agent.form_fill import build_form_fill_skill
+from orchestrator_agent.settings import AgentSettings
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 from pydantic_evals import Dataset
@@ -52,11 +55,6 @@ from pydantic_evals.reporting import EvaluationReport, EvaluationReportAdapter
 from rich.align import Align
 from rich.console import Console
 from rich.table import Table
-
-from orchestrator_agent.agent import WFOAgent, build_agent, new_deps
-from orchestrator_agent.form_fill import build_form_fill_skill
-from orchestrator_agent.settings import AgentSettings
-
 
 _MODELS = TypeAdapter(list[EvalModel])
 

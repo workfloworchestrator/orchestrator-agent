@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from contextlib import asynccontextmanager
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from a2a.server.agent_execution import RequestContext
@@ -22,7 +22,7 @@ from orchestrator_agent.form_fill.start import NOT_APPROVED, REJECTED
 from orchestrator_agent.persistence import dump_messages
 from orchestrator_agent.state import FormFillSession, FormPhase, SearchState
 
-from .conftest import make_text_result_event, mock_event_stream
+from .conftest import make_text_result_event, mock_event_stream, stub_a2a_persistence
 
 START = ToolCallPart(tool_name="start_workflow", args={}, tool_call_id="s1")
 WAITING: list[ModelMessage] = [
@@ -61,8 +61,7 @@ async def _execute(context: RequestContext, prior: SearchState | None, setup=lam
         patch("orchestrator_agent.adapters.a2a.adapter.PostgresStatePersistence") as persistence,
         patch("orchestrator.core.db.db"),
     ):
-        persistence.return_value.load_state = AsyncMock(return_value=prior)
-        persistence.return_value.snapshot = AsyncMock()
+        stub_a2a_persistence(persistence, prior)  # the executor reads the thread and saves the turn, merged
         await WFOAgentExecutor(agent).execute(context, queue)
     statuses = []
     while not queue.queue.empty():

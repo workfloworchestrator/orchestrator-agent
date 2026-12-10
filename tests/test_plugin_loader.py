@@ -15,12 +15,12 @@ from orchestrator_agent.capabilities.spec import PluginSpec
 
 def test_default_specs_present():
     by_id = {s.id: s for s in load_plugin_specs()}
-    assert {"search", "aggregate", "entity", "export", "workflow"} <= set(by_id)
+    assert {"search", "aggregate", "entity", "export", "relations", "workflow"} <= set(by_id)
 
 
 def test_specs_sorted_by_id():
     ids = [s.id for s in load_plugin_specs()]
-    assert ids == ["aggregate", "entity", "export", "search", "workflow"]
+    assert ids == ["aggregate", "entity", "export", "relations", "search", "workflow"]
 
 
 def test_workflow_plugin_only_lists_and_hands_off():

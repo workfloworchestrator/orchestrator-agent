@@ -73,14 +73,18 @@ data the agent attaches to an aggregate result, shows the tools as they run, kee
 of the tab, and sends what the host page knows (the subscription on screen) as AG-UI context. Its props and
 theming are in that repository's README.
 
-`demos/web/` is a page with nothing on it but the popup, installed from that repository:
+`demos/web/` is a page with nothing on it but the popup. It installs
+`@orchestrator-ui/orchestrator-agent-chat` from that repository's `main` branch:
 
 ```bash
 cd demos/web && npm install && AGENT_URL=http://127.0.0.1:8080 npm run dev     # http://localhost:5173
 ```
 
 The page needs no CORS on the agent: its dev server forwards `/agui/` and `/chats` to it, so the browser sees
-one origin. With OAuth2 on, the popup's `token` prop is the bearer the agent forwards to core.
+one origin. See the [Vite configuration](demos/web/vite.config.js) and the
+[chat setup guide](docs/guides/chat-popup.md#proxy-setup) for proxy settings, including nginx.
+The demo does not provide a sign-in flow. With OAuth2 on, pass a valid access token through the popup's
+`token` prop; the agent forwards it to Core.
 
 **The contract.** The popup's types come from this agent's OpenAPI document, which also names what travels
 inside AG-UI messages (`adapters/ag_ui/contract.py`): the artifact reference a tool result carries with its
@@ -133,7 +137,9 @@ development setting.
 | `OAUTH2_RESOURCE_SERVER_ID` | *(none)* | OAuth2 client id for the outbound service-account grant |
 | `OAUTH2_RESOURCE_SERVER_SECRET` | *(none)* | OAuth2 client secret for the outbound service-account grant |
 | `OAUTH2_TOKEN_URL` | *(none)* | OAuth2 token endpoint for outgoing client-credentials requests |
+| `RESULT_TABLE_ROW_CAP` | `50` | The most rows of a search result the reply shows in its table; a longer result is cut off with a "Showing N of M" note. Grouped aggregations are not capped |
 | `LANGFUSE_ENABLED` | `false` | Enable Langfuse OpenTelemetry tracing. Requires the `langfuse` extra and the `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` / `LANGFUSE_HOST` environment variables |
+| `OTEL_ENABLED` | `false` | Export OpenTelemetry traces over OTLP, for example to a collector. Needs the `otel` extra (the `langfuse` extra contains the same packages) and is configured by the standard `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` variables. Ignored with a warning when `LANGFUSE_ENABLED` is set |
 
 The application reads the process environment, not `.env` automatically. See [Configuration](docs/reference/configuration.md)
 for the complete settings and [authentication setup](docs/guides/secure-agent.md) for identity forwarding and service accounts.

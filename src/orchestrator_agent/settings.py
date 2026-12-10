@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import Field, SecretStr
@@ -68,6 +69,64 @@ class AgentSettings(BaseSettings):
         description="Enable Langfuse OpenTelemetry tracing. Requires the 'langfuse' extra and the "
         "LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY / LANGFUSE_HOST environment variables.",
     )
+    OTEL_ENABLED: bool = Field(
+        default=False,
+        description="Export OpenTelemetry traces over OTLP, e.g. to a collector. Requires the 'otel' (or 'langfuse') "
+        "extra and is configured by the standard OTEL_EXPORTER_OTLP_* / OTEL_SERVICE_NAME / OTEL_RESOURCE_ATTRIBUTES "
+        "environment variables. Ignored with a warning when LANGFUSE_ENABLED is set.",
+    )
+
+    EVENT_LOOP_STALL_SECONDS: float = Field(
+        default=5.0,
+        ge=0,
+        description="Log a warning with the stack of the blocking code when the event loop has not turned for this "
+        "many seconds, and again for every further period the block lasts. 0 turns the watchdog off.",
+    )
+
+    A2A_TASK_DEADLINE_SECONDS: float = Field(
+        default=540.0,
+        ge=0,
+        description="The longest an A2A task may run. When it is reached the run is cancelled and the task ends with "
+        "the tool results gathered so far, marked as incomplete (or fails when there are none). Keep it below the "
+        "timeout of the calling agent (kagent's remote-agent tool: 600 seconds), so the answer arrives before the "
+        "caller gives up. 0 turns the limit off.",
+    )
+
+    RESULT_TABLE_ROW_CAP: int = Field(
+        default=50,
+        ge=1,
+        description="The most rows of a search result the reply shows in its Markdown table. A longer result is cut "
+        "off with a 'Showing N of M' note. A caller that has to narrow a result down by title needs the rows "
+        "in the reply, so keep it high enough for that. Grouped aggregations are not capped.",
+    )
+
+    SCRATCH_DIR: Path | None = Field(
+        default=None,
+        description="Root of the conversation scratch space on a volume shared with the agent that calls this one "
+        "over A2A. The rows of a tool result are saved there as CSV files in a folder per conversation, for that "
+        "agent's sandboxed Python to read. Unset: the scratch space is off.",
+    )
+    SCRATCH_MAX_FILE_BYTES: int = Field(
+        default=20_000_000,
+        ge=0,
+        description="Largest CSV file the scratch space accepts. A larger result is not saved, and the reply says so.",
+    )
+    SCRATCH_VIRTUAL_DIR: str = Field(
+        default="/data",
+        description="The path the scratch folder of a conversation has inside the caller's sandbox. It is only "
+        "written into the reply text, as the location of the saved files.",
+    )
+    SCRATCH_REPLY_TABLE_MAX_ROWS: int = Field(
+        default=100,
+        ge=0,
+        description="A table in the reply with more data rows than this is cut down to a preview, when its rows are "
+        "saved to a scratch file.",
+    )
+    SCRATCH_REPLY_PREVIEW_ROWS: int = Field(
+        default=20,
+        ge=0,
+        description="The number of rows a cut-down table in the reply keeps.",
+    )
 
     def create_model_settings(self) -> ModelSettings | None:
         """The pydantic-ai model settings from ``AGENT_MODEL_SETTINGS``; None when none are configured.
@@ -89,9 +148,11 @@ class AgentSettings(BaseSettings):
             return self.AGENT_MODEL
 
         from pydantic_ai.models.openai import OpenAIChatModel
+        from pydantic_ai.profiles.openai import OpenAIModelProfile
 
         model_name = self.AGENT_MODEL
         provider_prefix = None
+        profile: OpenAIModelProfile | None = None
         if ":" in model_name:
             provider_prefix, model_name = model_name.split(":", 1)
 
@@ -107,8 +168,11 @@ class AgentSettings(BaseSettings):
             from pydantic_ai.providers.openai import OpenAIProvider
 
             provider = OpenAIProvider(base_url=self.AGENT_API_BASE, api_key=self.AGENT_API_KEY)  # type: ignore[assignment]
+            # The agent's instructions arrive as several system messages; strict backends (some vLLM/LiteLLM
+            # chat templates, e.g. Qwen3.8-Flash-Next) reject that with a 422, so send them as one.
+            profile = OpenAIModelProfile(openai_chat_supports_multiple_system_messages=False)
 
-        return OpenAIChatModel(model_name, provider=provider)
+        return OpenAIChatModel(model_name, provider=provider, profile=profile)
 
 
 agent_settings = AgentSettings()

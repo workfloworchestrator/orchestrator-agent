@@ -84,14 +84,19 @@ of Markdown:
 - The **write tool gate**, on A2A, `/v1` and AG-UI (the agent with the form-fill skill), hides Core's three named
   workflow mutations from the model, so built-in workflow starts go
   through the form-fill skill. See [Read tools and write tools](#read-tools-and-write-tools).
-- **History trimming** keeps a sliding window of the conversation.
+- **History trimming** keeps a sliding window of the conversation. A tool result from an earlier call is also
+  bounded; see [Conversation persistence](#conversation-persistence).
 
 Tables and charts are **rendered blocks**: the agent builds a Markdown table or a Mermaid chart from the result in
-code. The A2A and chat adapters append these blocks to the answer, so the rendered rows and numbers are not retyped
-by the model. AG-UI exposes the blocks as artifact metadata for the frontend to render. MCP returns the raw result
-JSON alongside the model's answer. Export download metadata is delivered through AG-UI; the other interfaces
-do not deliver Core's standard export URL after the plugin strips it from the model-visible payload. See
-[Export delivery](endpoints.md#export-delivery).
+code. A grouped aggregation is a table unless the `aggregate` call set `visualization_type` (the model sets it only
+when the request asks for a chart); search results are always a table. The A2A and chat adapters append blocks to the
+answer, so the rendered rows and numbers are not retyped by the model. Only the non-empty blocks of the last tool
+round that produced any are appended (a tool round is the tool results between two model responses, and a query that
+found nothing has no block to show): the tables of earlier rounds are the model probing the schema on its way to the
+real query. Identical blocks of that round are appended once. AG-UI exposes the blocks as artifact metadata for the
+frontend to render. MCP returns the raw result JSON alongside the model's answer. Export download metadata is
+delivered through AG-UI; the other interfaces do not deliver Core's standard export URL after the plugin strips it
+from the model-visible payload. See [Export delivery](endpoints.md#export-delivery).
 
 ## Workflow forms
 
@@ -143,6 +148,17 @@ The agent connects directly to the WFO PostgreSQL database using `DATABASE_URI`.
 and state snapshots in `graph_snapshots`, using the models supplied by Orchestrator Core. A snapshot includes
 message history, query state and any open workflow form. Later turns load the latest snapshot for the conversation.
 
+No tool result in the stored history is larger than 20,000 characters (the JSON text of its content). A larger
+one, such as a grouped aggregation over every subscription, is kept as its first 20,000 characters (marker
+included) with a note of its original size and that the query can be re-run. A tool result's artifact over 10,000
+characters of JSON is bounded too (the client received it whole in the turn that produced it): a query artifact
+keeps its reference (query, description, result count) without the table or chart it rendered, so a reopened chat
+still shows which query a result came from, and any other artifact that large is dropped. This is
+applied when the history is saved and when it is loaded, so threads stored before the limit existed are repaired on
+their next call; each truncated result is logged with its tool name and original size. The call that produced a
+result still gives the model the whole result: only the history replayed to later calls is bounded, so the model
+re-runs a query when it needs rows of an earlier result again.
+
 A2A, OpenAI chat completions and AG-UI replay stored message history. AG-UI takes the new turn's messages from
 the frontend, replaces client-supplied state with stored state, and saves the resulting history. The MCP endpoint records
 individual runs but does not load or snapshot conversation state.
@@ -166,6 +182,130 @@ locking or workflow-start deduplication for concurrent workers or replicas.
 The [chats API](endpoints.md#chats-api) lists, reads and deletes AG-UI threads and proxies exports prepared in
 that chat. Chat deletion removes the thread's snapshots and run records, so the
 database role needs `DELETE` on `graph_snapshots` and `agent_runs` as well as the permissions used for persistence.
+
+## Conversation scratch space
+
+An agent that calls this one over A2A can have its sandboxed Python read the rows of an answer instead of having its
+model retype them. This is off unless `SCRATCH_DIR` is set; see
+[Conversation scratch space](configuration.md#conversation-scratch-space) for the settings and the folder layout.
+
+When the folder exists, the agent saves the rows of the final tool round of a turn: the round whose tables
+(or charts) are appended to the answer, not the probes before it. A `search` or a grouped `aggregate` result becomes one
+CSV file; a scalar aggregate, an empty result and every other tool are not saved. Each saved result adds a line to the
+end of the answer, naming the conversation, the file as the caller sees it (under `SCRATCH_VIRTUAL_DIR`), the number of
+rows and the columns:
+
+```text
+Saved for run_python: conversation=2d2900fa-e77a-428c-a385-7f46cf16a457 file=/data/q-1.csv (152 rows; columns: customer_id, count)
+```
+
+A table with more data rows than `SCRATCH_REPLY_TABLE_MAX_ROWS` (a data row is a table row other than the header, the
+separator and a `**Total**` row) is cut down when its rows are saved: the answer keeps the header, the first
+`SCRATCH_REPLY_PREVIEW_ROWS` rows, the totals row if there is one, and the line
+`… <n> rows in total; all rows are in /data/<file>`, followed by the file line. A table that is not cut down, and a
+result without a table, still get the file line. A result whose CSV is larger than `SCRATCH_MAX_FILE_BYTES` is not
+written, keeps its whole table, and is followed by `Not saved for run_python: <n> rows exceed the scratch file limit`.
+
+Only the A2A route does this, only when an agent calls (the request header `x-kagent-source` is `agent`, which
+kagent's remote-agent tool sets), and only for a conversation whose id is a UUID. A person chatting with this agent
+directly, and any other caller, gets the answer it would get without a scratch folder: whole tables and no file line.
+A scratch-enabled call with a conversation id that is not a UUID is logged once at info level per id and saves nothing.
+Chat completions, AG-UI and MCP never write files, and nothing in their answers changes. A saved file is readable by
+every user (mode `0644`), because the caller's sandbox may run under another uid. Saving is best-effort: when the folder cannot be created or a
+file cannot be written (a read-only or full share), the agent logs an error with the conversation, the tool and the
+reason, and the answer is the one there would be without a scratch folder: whole tables and no file line.
+
+## Cancellation and time limit
+
+A model step takes minutes on a self-hosted model, and a calling agent gives up on a request after a timeout
+(kagent's remote-agent tool: 600 seconds). A run that nobody waits for any more is a cost, and when it holds the
+conversation's turn lock it also makes the caller's next request wait for it. The A2A route therefore stops a run
+when its answer is no longer wanted:
+
+| Cause | What happens |
+| --- | --- |
+| The client cancels the task (`CancelTask`) | The run is cancelled and the task ends as canceled |
+| The client of a streaming request, or of a request that does not return immediately, goes away before the answer | The agent sees it when the request ends with the task still working, logs `A2A client left before the answer: cancelling the task`, and cancels the task the same way |
+| A newer request for the same conversation arrives while an older one runs or waits | The older ones are cancelled (the newest wins), the log says `A newer request supersedes the running turn(s) of the conversation`, and the newer one starts at once instead of queueing behind them. Nothing of a cancelled turn is stored: the newer turn continues from the conversation as it was before |
+| The task reaches `A2A_TASK_DEADLINE_SECONDS` (default 540) | See below |
+
+Each cancelled run logs `A2A execute: Task cancelled` with its cause. A client that only polls for the task leaves no
+sign when it leaves; for it the time limit and the newer request are what end an abandoned run. Chat completions
+keep the queue: its turns of one conversation still run one after the other.
+
+A run also ends early when its model returns nothing usable after its retries (pydantic-ai's
+`UnexpectedModelBehavior`, for instance an empty answer after tool calls) and when it reaches the time limit. The
+limit is below the caller's timeout on purpose: the caller then gets an answer instead of giving up. What the task
+returns depends on what the run had gathered:
+
+- **Results gathered:** the task completes with the note `Incomplete result: the run stopped because …`, followed by
+  the rendered tables and charts of the last tool round that produced any (and their file lines when the scratch
+  space is on). Every artifact has gone out as an A2A artifact as it was found, as always. The conversation keeps its
+  earlier memory; this turn is not added to it.
+- **Nothing to show** (no tool call, or only results without a table or chart): the task fails with
+  `Task failed: <reason>, and no results were gathered.`
+
+## Concurrency and the event loop
+
+Every request of a process runs on one asyncio event loop: the model calls and the calls to Core wait on the network
+without holding it, but work in Python that does not wait holds up every other request until it is done, including the
+agent card that a readiness probe reads. Processing a large tool result is such work: the MCP client checks the
+structured result against the tool's output schema, the agent renders its table or chart, and the stored history of
+the conversation is converted to and from JSON. For an aggregation of 80,000 buckets these steps took a few seconds
+of CPU in total, and a process that processes a larger result is silent for that long.
+
+The agent therefore runs these steps on a small pool of worker threads (`orchestrator_agent.offload.off_loop`, four
+threads, separate from the threads that serve `/health`):
+
+| Step | Where |
+| --- | --- |
+| Check of a tool result against its output schema | The MCP client, for every tool call, including the form-fill skill's |
+| Table and chart rendering of query results | The plugin capability that maps a tool result to its artifact |
+| Conversion of the history to and from JSON | A2A, chat completions, AG-UI |
+| The A2A artifact part of a result | A2A |
+| The snapshot of the state, and reading it back | Conversation persistence |
+| The text of a Core rejection, which embeds what it rejected | The MCP client |
+| The structured data of a result | The agent `/mcp` endpoint |
+
+A thread does not make this work faster. Python's global interpreter lock lets one thread run Python at a time, so
+the work still takes the same CPU time, and two heavy requests in one process share one core. What changes is who
+waits: the interpreter switches between threads every few milliseconds, so the loop gets turns while the work is
+going on and the other requests and the probe are answered, where on the loop itself nothing else would run until
+the work was done. One call into a library that holds the lock for its whole duration (parsing one very large JSON
+document) is not interrupted, so a block of that length remains: about half a second for an aggregation of 80,000
+buckets. The access to PostgreSQL (`db.session`, used by A2A, chat completions and AG-UI to load and store a
+conversation) is synchronous and also runs on the loop.
+
+For parallelism, use more processes: see [Worker processes](#worker-processes).
+
+### Watchdog
+
+A blocked loop cannot report itself, so a thread beside it does (`EVENT_LOOP_STALL_SECONDS`, default 5, `0` turns
+it off). When the loop has not turned for that long it logs `Event loop blocked` with the stack of the loop thread,
+and logs again for every further period the block lasts, so a long block produces a series of samples of where it
+sits. When the loop turns again it logs `Event loop turning again` with the longest block. A call that holds the
+interpreter lock is reported when it returns.
+
+### Worker processes
+
+uvicorn starts several processes when `WEB_CONCURRENCY` (or `--workers`) is above 1. Each has its own event loop, so a
+heavy request holds up only the requests of its own process; the others accept the new connections. The default is
+`1`, because these parts of the agent keep state in the memory of a process:
+
+- **A2A tasks.** The A2A SDK keeps its tasks in memory. A request that names a task (the answer to a paused workflow
+  form is a message on the same task, and so are `GetTask`, `CancelTask` and resubscribing) fails with *task does not
+  exist* when it reaches another process than the one that created the task. Clients cannot be pinned to a worker
+  inside a pod. The same holds for replicas of the agent behind one service without session affinity.
+- **Turn locks.** A2A and chat completions serialize the turns of one conversation with a lock in the memory of the
+  process (A2A cancels the older turn of a conversation instead of queueing it, likewise only within the process).
+  Two messages of one conversation in different processes load and store the state without it, and the last
+  one wins. A workflow start is not deduplicated across processes either.
+
+These keep their state in PostgreSQL and are safe with several processes: the AG-UI endpoint and the chats API, the
+chat completions endpoint (apart from the turn lock), and the agent `/mcp` endpoint, which is stateless. A deployment
+that serves only these can raise the number. Each process also costs memory (about 280 MiB when idle, and the peak of
+the largest result it processes: 80,000 buckets took about 600 MiB more), a connection pool to PostgreSQL, its own
+startup check of the Core tools and its own Langfuse client, so size the container and the database for the product.
 
 See [Configuration](configuration.md) for the database connection setting and
 [Endpoints and protocols](endpoints.md) for conversation identifiers and client requirements.

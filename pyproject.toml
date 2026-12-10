@@ -20,10 +20,18 @@ dependencies = [
 
 [project.optional-dependencies]
 langfuse = ["langfuse>=3.0.0"]
+# Plain OTLP export (OTEL_ENABLED): to a collector or any OTLP/HTTP backend, without Langfuse. The langfuse extra
+# pulls in the same two packages, so an install with either extra supports this mode.
+otel = [
+    "opentelemetry-sdk>=1.30",
+    "opentelemetry-exporter-otlp-proto-http>=1.30",
+]
 
 [dependency-groups]
 dev = [
     "mypy>=1.9",
+    "opentelemetry-sdk>=1.30",  # the OTEL_ENABLED tests run a real provider and exporter; the otel extra is not installed in CI
+    "opentelemetry-exporter-otlp-proto-http>=1.30",
     "pre-commit>=4.2.0",
     "pytest>=9.0.3",
     "pytest-asyncio>=0.24",

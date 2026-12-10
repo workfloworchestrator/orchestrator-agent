@@ -46,6 +46,7 @@ src/orchestrator_agent/capabilities/
     aggregate.md
     entity.md
     export.md
+    relations.md
     workflow.md
 ```
 

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 os.environ.setdefault("DATABASE_URI", "postgresql://test:test@localhost:5432/test")
 
 import pytest
+from pydantic import ValidationError
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import ModelRequest, ToolCallPart, ToolReturn, UserPromptPart
 from pydantic_ai.tools import ToolDefinition
@@ -29,7 +30,8 @@ from orchestrator_agent.capabilities.hooks import (
 )
 from orchestrator_agent.capabilities.spec import PluginSpec
 from orchestrator_agent.rendering.charts import aggregate_to_chart, aggregate_to_mermaid
-from orchestrator_agent.rendering.tables import search_to_markdown
+from orchestrator_agent.rendering.tables import aggregate_to_markdown, search_to_markdown
+from orchestrator_agent.settings import AgentSettings, agent_settings
 from orchestrator_agent.tool_names import (
     AGGREGATE_TOOL,
     CREATE_WORKFLOW_TOOL,
@@ -40,19 +42,21 @@ from orchestrator_agent.tool_names import (
 )
 
 
-def _artifact_for(tool: str, result):
+def _artifact_for(tool: str, result, args=None):
     """Dispatch a tool result to its plugin's artifact builder — mirrors the behavior classes.
 
     The real per-tool mapping now lives in ``behavior/artifacts.py`` (one builder per artifact type);
     this helper keeps the mapping assertions below tool-keyed and exercises those builders directly.
+    ``args`` are the arguments the model called the tool with.
     """
     payload = result.return_value if isinstance(result, ToolReturn) else result
+    call_args = args if args is not None else {}
     if tool in (SEARCH_TOOL, AGGREGATE_TOOL):
-        return query_artifact(tool, payload)
+        return query_artifact(tool, call_args, payload)
     if tool == EXPORT_QUERY_TOOL:
-        return export_artifact(tool, payload)
+        return export_artifact(tool, call_args, payload)
     if tool == RESOLVE_ENTITY_TOOL:
-        return data_artifact(tool, payload)
+        return data_artifact(tool, call_args, payload)
     return None
 
 
@@ -128,6 +132,37 @@ class TestPluginCapabilityBehavior:
         )
         assert isinstance(out, ToolReturn)
         assert isinstance(out.metadata, QueryArtifact)
+
+    @pytest.mark.parametrize(
+        ("args", "block_type"),
+        [
+            pytest.param({"group_by": ["status"]}, "markdown", id="no-chart-asked"),
+            pytest.param({"group_by": ["status"], "visualization_type": "pie"}, "mermaid", id="chart-asked"),
+        ],
+    )
+    async def test_real_loaded_aggregate_plugin_charts_only_on_request(self, args, block_type):
+        from orchestrator_agent.capabilities.behavior import build_plugin_capability
+        from orchestrator_agent.capabilities.loader import load_plugin_specs
+
+        cap = build_plugin_capability({s.id: s for s in load_plugin_specs()}["aggregate"])
+        result = {
+            "query_id": "q-agg",
+            "total_results": 2,
+            "visualization": "pie",
+            "results": [
+                {"group_values": {"status": "active"}, "aggregations": {"count": 7}},
+                {"group_values": {"status": "terminated"}, "aggregations": {"count": 2}},
+            ],
+        }
+        out = await cap.after_tool_execute(
+            SimpleNamespace(),
+            call=ToolCallPart(tool_name=AGGREGATE_TOOL, args=args),
+            tool_def=ToolDefinition(name=AGGREGATE_TOOL, parameters_json_schema={"properties": {}}),
+            args=args,
+            result=result,
+        )
+        assert isinstance(out.metadata, QueryArtifact)
+        assert out.metadata.rendered_block.type == block_type
 
 
 class TestArtifactDeclaration:
@@ -339,8 +374,8 @@ class TestArtifactMapping:
 class TestAggregateChart:
     """Deterministic Mermaid rendering of grouped aggregations (charts.aggregate_to_mermaid)."""
 
-    # Core's `visualization` hint is one of pie/line/table; a "table" hint on a grouped result
-    # still becomes a chart (default xychart bar) — that's the whole point of forcing the chart.
+    # Core's `visualization` hint is one of pie/line/table; when a chart was asked for, a "table" hint
+    # on a grouped result still renders (default xychart bar).
     GROUPED = {
         "visualization": "table",
         "results": [
@@ -380,18 +415,42 @@ class TestAggregateChart:
         assert RenderedBlock(type="mermaid", content="pie\n  x : 1").to_markdown() == "```mermaid\npie\n  x : 1\n```"
         assert RenderedBlock(type="markdown", content="| a |\n| - |").to_markdown() == "| a |\n| - |"
 
-    def test_artifact_for_upgrades_grouped_aggregate_to_chart(self):
-        payload = {"query_id": "q-agg", "total_results": 2, **self.GROUPED}
-        artifact = _artifact_for(AGGREGATE_TOOL, payload)
+    def test_grouped_aggregate_is_a_table_unless_a_chart_was_asked_for(self):
+        # Core fills `visualization` from its own heuristic even when nobody asked for a chart, so the
+        # hint alone is not a request: without `visualization_type` in the call, the result is a table.
+        payload = {"query_id": "q-agg", "total_results": 2, **self.GROUPED, "visualization": "bar"}
+        artifact = _artifact_for(AGGREGATE_TOOL, payload, args={"group_by": ["status"]})
+        assert artifact.query_id == "q-agg"  # still a QueryArtifact (export keeps working)
+        assert artifact.rendered_block is not None
+        assert artifact.rendered_block.type == "markdown"
+        assert artifact.rendered_block.content == aggregate_to_markdown(payload)
+        assert artifact.chart is None
+
+    @pytest.mark.parametrize("kind", ["bar", "pie", "line"])
+    def test_grouped_aggregate_is_charted_when_the_call_asks_for_a_chart(self, kind):
+        payload = {"query_id": "q-agg", "total_results": 2, **self.GROUPED, "visualization": kind}
+        artifact = _artifact_for(AGGREGATE_TOOL, payload, args={"visualization_type": kind})
         assert artifact.rendered_block is not None
         assert artifact.rendered_block.type == "mermaid"
-        assert artifact.query_id == "q-agg"  # still a QueryArtifact (export keeps working)
-        assert "xychart-beta" in artifact.rendered_block.content
+        assert artifact.rendered_block.content == aggregate_to_mermaid(payload)
         # The same chart as data, for a client that draws it itself (the popup).
         assert artifact.chart is not None
-        assert artifact.chart.kind == "bar"
+        assert artifact.chart.kind == kind
         assert artifact.chart.title == "count by status"
         assert [(p.label, p.value) for p in artifact.chart.points] == [("active", 7), ("inactive", 2)]
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            pytest.param({"visualization_type": None}, id="explicit-none"),
+            pytest.param("not-a-dict", id="unparsed-args"),
+        ],
+    )
+    def test_no_chart_request_without_a_chart_type(self, args):
+        payload = {"query_id": "q-agg", "total_results": 2, **self.GROUPED}
+        artifact = _artifact_for(AGGREGATE_TOOL, payload, args=args)
+        assert artifact.rendered_block is not None
+        assert artifact.rendered_block.type == "markdown"
 
     def test_chart_data_keeps_the_visualization_hint_and_the_metric(self):
         line = aggregate_to_chart({**self.GROUPED, "visualization": "line"})
@@ -399,6 +458,58 @@ class TestAggregateChart:
         pie = aggregate_to_chart({**self.GROUPED, "visualization": "pie"})
         assert pie is not None and pie.kind == "pie"
         assert aggregate_to_chart({"results": []}) is None
+
+    @pytest.mark.parametrize(
+        ("aggregations", "metric", "values"),
+        [
+            pytest.param(
+                [{"count": 4, "count_cumulative": 4}, {"count": 3, "count_cumulative": 7}],
+                "count_cumulative",
+                [4, 7],
+                id="count",
+            ),
+            pytest.param(
+                [{"sum_gb": 10, "sum_gb_cumulative": 10}, {"sum_gb": 5, "sum_gb_cumulative": 15}],
+                "sum_gb_cumulative",
+                [10, 15],
+                id="sum",
+            ),
+            pytest.param(
+                [
+                    {"avg_gb": 2, "count": 4, "count_cumulative": 4},
+                    {"avg_gb": 3, "count": 3, "count_cumulative": 7},
+                ],
+                "count_cumulative",
+                [4, 7],
+                id="several-aggregations-prefers-a-cumulative-count",
+            ),
+        ],
+    )
+    def test_cumulative_request_plots_the_running_total_not_the_per_bucket_value(self, aggregations, metric, values):
+        # With ``cumulative=True`` core returns the per-bucket aggregation *and* its ``<name>_cumulative`` running
+        # total on every row. The caller asked for the running total, so that is the series that is drawn.
+        payload = {
+            "visualization": "line",
+            "results": [
+                {"group_values": {"start_date": year}, "aggregations": aggs}
+                for year, aggs in zip(("2025", "2026"), aggregations, strict=True)
+            ],
+        }
+        chart = aggregate_to_chart(payload)
+        assert chart is not None
+        assert chart.metric == metric
+        assert [p.value for p in chart.points] == values
+        assert f"line [{', '.join(map(str, values))}]" in (aggregate_to_mermaid(payload) or "")
+
+    @pytest.mark.parametrize(
+        "row",
+        [
+            pytest.param({"group_values": {"status": "active"}, "aggregations": {}}, id="empty-aggregations"),
+            pytest.param({"group_values": {"status": "active"}}, id="no-aggregations"),
+        ],
+    )
+    def test_buckets_without_any_aggregation_leave_nothing_to_chart(self, row):
+        assert aggregate_to_chart({"results": [row]}) is None
 
     def test_artifact_for_scalar_aggregate_stays_query_artifact(self):
         payload = {
@@ -410,6 +521,154 @@ class TestAggregateChart:
         artifact = _artifact_for(AGGREGATE_TOOL, payload)
         assert isinstance(artifact, QueryArtifact)
         assert artifact.rendered_block is None
+
+
+class TestAggregateTable:
+    """Deterministic Markdown table for grouped aggregations (tables.aggregate_to_markdown)."""
+
+    @pytest.mark.parametrize(
+        ("results", "expected"),
+        [
+            pytest.param(
+                [
+                    {"group_values": {"customer": "TNO"}, "aggregations": {"count": 12}},
+                    {"group_values": {"customer": "TU Delft"}, "aggregations": {"count": 3}},
+                ],
+                "| customer | count |\n| --- | --- |\n| TNO | 12 |\n| TU Delft | 3 |\n| **Total** | 15 |",
+                id="count-total",
+            ),
+            pytest.param(
+                [
+                    {"group_values": {"status": "active"}, "aggregations": {"sum_bandwidth": 100, "avg_bandwidth": 50}},
+                    {"group_values": {"status": "initial"}, "aggregations": {"sum_bandwidth": 20, "avg_bandwidth": 10}},
+                ],
+                "| status | sum_bandwidth | avg_bandwidth |\n"
+                "| --- | --- | --- |\n"
+                "| active | 100 | 50 |\n"
+                "| initial | 20 | 10 |\n"
+                "| **Total** | 120 |  |",
+                id="sum-total-avg-left-empty",
+            ),
+            pytest.param(
+                [
+                    {"group_values": {"customer": "TNO", "node": "a"}, "aggregations": {"count": 12}},
+                    {"group_values": {"customer": "TU Delft", "node": "b"}, "aggregations": {"count": 3}},
+                ],
+                "| customer | node | count |\n"
+                "| --- | --- | --- |\n"
+                "| TNO | a | 12 |\n"
+                "| TU Delft | b | 3 |\n"
+                "| **Total** |  | 15 |",
+                id="multi-key-total-in-first-key-column-only",
+            ),
+            pytest.param(
+                [
+                    {"group_values": {"k": "a"}, "aggregations": {"count": 0.1, "sum_x": 1.5}},
+                    {"group_values": {"k": "b"}, "aggregations": {"count": 0.2, "sum_x": 2.25}},
+                ],
+                "| k | count | sum_x |\n| --- | --- | --- |\n| a | 0.1 | 1.5 |\n| b | 0.2 | 2.25 |\n| **Total** | 0.3 | 3.75 |",
+                id="floats-without-binary-noise",
+            ),
+            pytest.param(
+                [
+                    {"group_values": {"k": "a"}, "aggregations": {"count": 4}},
+                    {"group_values": {"k": "b"}, "aggregations": {"count": "n/a"}},
+                    {"group_values": {"k": "c"}, "aggregations": {"count": None}},
+                    {"group_values": {"k": "d"}, "aggregations": {"count": True}},
+                ],
+                "| k | count |\n| --- | --- |\n| a | 4 |\n| b | n/a |\n| c |  |\n| d | True |\n| **Total** | 4 |",
+                id="non-numeric-cells-count-as-zero",
+            ),
+            pytest.param(
+                [
+                    {"group_values": {"k": "a"}, "aggregations": {"Count": 1, "SUM_Speed": 2}},
+                    {"group_values": {"k": "b"}, "aggregations": {"Count": 3, "SUM_Speed": 4}},
+                ],
+                "| k | Count | SUM_Speed |\n| --- | --- | --- |\n| a | 1 | 2 |\n| b | 3 | 4 |\n| **Total** | 4 | 6 |",
+                id="additive-names-are-case-insensitive",
+            ),
+            pytest.param(
+                [
+                    {"group_values": {"k": "a"}, "aggregations": {"count": 1, "COUNT_DISTINCT_customer": 2}},
+                    {"group_values": {"k": "b"}, "aggregations": {"count": 3, "COUNT_DISTINCT_customer": 4}},
+                ],
+                "| k | count | COUNT_DISTINCT_customer |\n| --- | --- | --- |\n| a | 1 | 2 |\n| b | 3 | 4 |\n| **Total** | 4 |  |",
+                id="distinct-counts-are-not-summed",
+            ),
+            pytest.param(
+                [
+                    {"group_values": {"year": "2025"}, "aggregations": {"count": 4, "count_cumulative": 4}},
+                    {"group_values": {"year": "2026"}, "aggregations": {"count": 3, "count_cumulative": 7}},
+                ],
+                "| year | count | count_cumulative |\n| --- | --- | --- |\n| 2025 | 4 | 4 |\n| 2026 | 3 | 7 |\n"
+                "| **Total** | 7 |  |",
+                id="running-totals-are-not-summed",
+            ),
+        ],
+    )
+    def test_additive_aggregations_get_a_totals_row(self, results, expected):
+        assert aggregate_to_markdown({"results": results}) == expected
+
+    @pytest.mark.parametrize(
+        ("results", "expected"),
+        [
+            pytest.param(
+                [{"group_values": {"customer": "TNO"}, "aggregations": {"count": 12}}],
+                "| customer | count |\n| --- | --- |\n| TNO | 12 |",
+                id="single-bucket",
+            ),
+            pytest.param(
+                [
+                    {"group_values": {"k": "a"}, "aggregations": {"min_speed": 1, "max_speed": 5}},
+                    {"group_values": {"k": "b"}, "aggregations": {"min_speed": 2, "max_speed": 9}},
+                ],
+                "| k | min_speed | max_speed |\n| --- | --- | --- |\n| a | 1 | 5 |\n| b | 2 | 9 |",
+                id="min-max-only",
+            ),
+            pytest.param(
+                [
+                    {"group_values": {"k": "a"}, "aggregations": {"avg_speed": 1}},
+                    {"group_values": {"k": "b"}, "aggregations": {"avg_speed": 2}},
+                ],
+                "| k | avg_speed |\n| --- | --- |\n| a | 1 |\n| b | 2 |",
+                id="avg-only",
+            ),
+            pytest.param(
+                [
+                    {"group_values": {"k": "a"}, "aggregations": {"count_distinct": 2}},
+                    {"group_values": {"k": "b"}, "aggregations": {"count_distinct": 4}},
+                ],
+                "| k | count_distinct |\n| --- | --- |\n| a | 2 |\n| b | 4 |",
+                id="distinct-count-only",
+            ),
+        ],
+    )
+    def test_no_totals_row_when_nothing_adds_up(self, results, expected):
+        assert aggregate_to_markdown({"results": results}) == expected
+
+    def test_every_row_is_kept(self):
+        # Grouping is the uncapped way to list a population; a table that drops rows would be wrong.
+        rows = [{"group_values": {"n": f"node-{i}"}, "aggregations": {"count": i}} for i in range(500)]
+        table = aggregate_to_markdown({"results": rows})
+        assert table is not None
+        assert table.count("\n") == 502  # header + separator + 500 rows + totals row
+        assert table.endswith(f"| **Total** | {sum(range(500))} |")
+
+    def test_cells_cannot_break_the_row(self):
+        payload = {"results": [{"group_values": {"name": "a|b\nc"}, "aggregations": {"count": 1}}]}
+        assert "| a\\|b c | 1 |" in aggregate_to_markdown(payload)
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            pytest.param({"results": [{"group_values": {}, "aggregations": {"count": 7}}]}, id="scalar"),
+            pytest.param({"results": []}, id="no-rows"),
+            pytest.param({}, id="no-results"),
+            pytest.param("nope", id="not-a-dict"),
+        ],
+    )
+    def test_nothing_to_tabulate_returns_none(self, payload):
+        assert aggregate_to_markdown(payload) is None
 
 
 class TestSearchTable:
@@ -440,11 +699,44 @@ class TestSearchTable:
         }
         assert "| Type | Title | ID |" in search_to_markdown(rows)
 
-    def test_row_cap_and_count(self):
-        rows = {"results": [{"entity_id": str(i), "entity_type": "SUBSCRIPTION", "title": f"S{i}"} for i in range(15)]}
+    @pytest.mark.parametrize(
+        ("cap", "total", "shown", "note"),
+        [
+            pytest.param(None, 49, 49, None, id="default-below-cap"),
+            pytest.param(None, 50, 50, None, id="default-at-cap"),
+            pytest.param(None, 51, 50, "_Showing 50 of 51._", id="default-above-cap"),
+            pytest.param(None, 120, 50, "_Showing 50 of 120._", id="default-far-above-cap"),
+            pytest.param(3, 2, 2, None, id="custom-below-cap"),
+            pytest.param(3, 3, 3, None, id="custom-at-cap"),
+            pytest.param(3, 15, 3, "_Showing 3 of 15._", id="custom-above-cap"),
+        ],
+    )
+    def test_row_cap_and_count(self, monkeypatch, cap, total, shown, note):
+        if cap is not None:
+            monkeypatch.setattr(agent_settings, "RESULT_TABLE_ROW_CAP", cap)
+        rows = {
+            "results": [{"entity_id": str(i), "entity_type": "SUBSCRIPTION", "title": f"S{i}"} for i in range(total)]
+        }
         md = search_to_markdown(rows)
-        assert md.count("| S") == 10  # capped at 10 data rows
-        assert "Showing 10 of 15" in md
+        assert md.count("| S") == shown
+        assert ("Showing" in md) == (note is not None)
+        assert note is None or md.endswith(note)
+
+    def test_default_row_cap_is_fifty(self):
+        assert AgentSettings().RESULT_TABLE_ROW_CAP == 50
+
+    def test_row_cap_is_read_from_the_environment(self, monkeypatch):
+        monkeypatch.setenv("RESULT_TABLE_ROW_CAP", "7")
+        assert AgentSettings().RESULT_TABLE_ROW_CAP == 7
+
+    def test_row_cap_must_be_positive(self, monkeypatch):
+        monkeypatch.setenv("RESULT_TABLE_ROW_CAP", "0")
+        with pytest.raises(ValidationError):
+            AgentSettings()
+
+    def test_has_more_note_below_the_cap(self):
+        rows = {"has_more": True, "results": [{"entity_id": "1", "entity_type": "SUBSCRIPTION", "title": "S1"}]}
+        assert "_Showing 1; more available" in search_to_markdown(rows)
 
     def test_no_rows_returns_none(self):
         assert search_to_markdown({"results": []}) is None

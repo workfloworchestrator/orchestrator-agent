@@ -46,6 +46,9 @@ RESTART_FROM_PAGE_TOOL = "restart_from_page"
 CANCEL_FORM_TOOL = "cancel_form"
 START_WORKFLOW_TOOL = "start_workflow"  # starts the filled form's workflow; runs only once the person approved
 
+# Local (non-MCP) tool: a subscription's in_use_by / depends_on tables from core's GraphQL API; not in ALL_TOOL_NAMES.
+SUBSCRIPTION_RELATIONS_TOOL = "subscription_relations"
+
 # Parameters of the workflow tools above, as their MCP schemas name them.
 # ``create_workflow`` is a path-plus-body endpoint in core with no request model to build its arguments from;
 # every other tool's arguments come from core's request models (``orchestrator.core.schemas.mcp_tools``).

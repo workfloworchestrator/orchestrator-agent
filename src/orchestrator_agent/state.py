@@ -100,3 +100,6 @@ class SearchState(BaseModel):
     owner: str | None = None  # the subject of the person the thread belongs to, on a route that binds threads (AG-UI)
     form_fill: FormFillSession | None = None
     hitl: bool = Field(default=False, exclude=True)  # this turn's caller can show an approval (a start needs one)
+    # The messages this turn's run produced (pydantic-ai's ``new_messages``, stamped with the run's id, so a trimmed
+    # history does not hide them): what a save merges into a history that other turns extended meanwhile.
+    turn_messages: list[dict[str, Any]] = Field(default_factory=list, exclude=True)

@@ -7,9 +7,15 @@ DB calls.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import threading
+import time
+from collections import deque
+from itertools import repeat, takewhile
 from typing import Any, AsyncIterator
+from unittest.mock import AsyncMock
 
 # Set required env vars before any orchestrator_agent imports trigger Settings instantiation.
 os.environ.setdefault("DATABASE_URI", "postgresql://test:test@localhost:5432/test")
@@ -93,3 +99,49 @@ def parse_sse_events(raw_chunks: list[bytes]) -> list[dict]:
             if line.startswith("data: "):
                 events.append(json.loads(line[6:]))
     return events
+
+
+def spin(stop: threading.Event, limit: float = 3.0) -> None:
+    """Pure-Python CPU work until ``stop`` is set (or ``limit`` seconds pass): what a heavy request does.
+
+    On the event loop it blocks every other request; the limit only keeps a failing test from hanging.
+    """
+    deadline = time.perf_counter() + limit
+    deque(takewhile(lambda _: not stop.is_set() and time.perf_counter() < deadline, repeat(None)), maxlen=0)
+
+
+async def loop_lags(ticks: int = 5, every: float = 0.01) -> list[float]:
+    """How long the event loop took to wake up from each of ``ticks`` sleeps, beyond the sleep itself.
+
+    A loop that is blocked cannot wake the sleeper: the lag is the length of the block. Run it while the heavy
+    work under test is going on and assert on ``max``.
+    """
+
+    async def tick() -> float:
+        started = time.perf_counter()
+        await asyncio.sleep(every)
+        return time.perf_counter() - started - every
+
+    return [await tick() for _ in range(ticks)]
+
+
+# What a request may be held up by another one's heavy work and still count as served promptly. A blocked loop
+# is held up for the whole of the work (the ``spin`` limit), so this is generous, not a timing assertion.
+RESPONSIVE = 1.0
+
+
+def stub_a2a_persistence(persistence: Any, prior: Any = None) -> Any:
+    """Stub the A2A adapter's ``PostgresStatePersistence`` mock; the instance, for assertions.
+
+    The thread starts at ``prior`` (a SearchState or None) and a save keeps the turn's state as it is (nothing
+    saved in between).
+    """
+    from datetime import UTC, datetime
+
+    from orchestrator_agent.persistence import StoredThread
+
+    stored = None if prior is None else StoredThread("chat-1", "a2a", datetime(2026, 1, 1, tzinfo=UTC), prior)
+    instance = persistence.return_value
+    instance.load_thread = AsyncMock(return_value=stored)
+    instance.save_turn = AsyncMock(side_effect=lambda state, base: state)
+    return instance
