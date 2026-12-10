@@ -27,7 +27,12 @@ otel = [
     "opentelemetry-exporter-otlp-proto-http>=1.30",
 ]
 # Substrate mode (AGENT_MODE=substrate): the agent as a kagent 1.0 Harness, which talks gRPC to the control plane.
-substrate = ["a2a-sdk[grpc]>=1.1.5,<2"]
+# The floors are what the committed gRPC stubs validate at import time (GRPC_GENERATED_VERSION, ValidateProtobufRuntimeVersion).
+substrate = [
+    "a2a-sdk[grpc]>=1.1.5,<2",
+    "grpcio>=1.86,<2",
+    "protobuf>=7.35.1,<8",
+]
 
 [dependency-groups]
 dev = [
