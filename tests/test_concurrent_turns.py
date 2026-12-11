@@ -28,7 +28,7 @@ import pytest
 
 from orchestrator_agent.adapters.a2a import WFOAgentExecutor
 from orchestrator_agent.persistence import PostgresStatePersistence, StoredThread, merge_turn
-from orchestrator_agent.state import FormFillSession, SearchState
+from orchestrator_agent.state import FormFillSession, FormPhase, SearchState
 from orchestrator_agent.turn import ConversationLocks
 
 
@@ -162,7 +162,7 @@ class TestHoldChoosesHowTheTurnRuns:
     @pytest.mark.asyncio
     async def test_turns_overlap_only_when_none_continues_a_form(self, form_open: bool, asks: bool, together: bool):
         state = SearchState(
-            form_fill=FormFillSession(workflow_key="create_x", status="confirming") if form_open else None
+            form_fill=FormFillSession(workflow_key="create_x", status=FormPhase.CONFIRMING) if form_open else None
         )
         persistence = MagicMock()
         persistence.load_thread = AsyncMock(return_value=_stored(state, 1))

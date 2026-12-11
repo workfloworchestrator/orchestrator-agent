@@ -26,10 +26,18 @@ from orchestrator_agent.settings import AgentSettings
 
 
 def test_create_model_returns_string_when_no_custom_config():
-    settings = AgentSettings(AGENT_MODEL="openai:gpt-4o")
+    settings = AgentSettings(AGENT_MODEL="anthropic:claude-haiku-5-5")
     result = settings.create_model()
-    assert result == "openai:gpt-4o"
+    assert result == "anthropic:claude-haiku-5-5"
     assert isinstance(result, str)
+
+
+@patch.dict("os.environ", {"OPENAI_API_KEY": "env-key"})
+def test_an_openai_model_is_a_chat_model_even_without_custom_config():
+    result = AgentSettings().create_model()  # the default model, as a deployment and the eval build it
+    assert isinstance(result, OpenAIChatModel)
+    assert isinstance(result._provider, OpenAIProvider)
+    assert result.model_name == "gpt-6.1-terra"
 
 
 def test_create_model_returns_openai_model_when_both_set():

@@ -75,7 +75,7 @@ All settings are listed in [Configuration](reference/configuration.md).
     DATABASE_URI=postgresql+psycopg://user:pass@localhost/orchestrator
     WFO_CORE_MCP_URL=http://localhost:8081/mcp
     BASE_URL=http://localhost:8080
-    AGENT_MODEL=openai:gpt-4o
+    AGENT_MODEL=openai:gpt-6.1-terra
     AGENT_API_KEY=<your key>
     OAUTH2_ACTIVE=false
     ```
@@ -88,7 +88,7 @@ All settings are listed in [Configuration](reference/configuration.md).
     DATABASE_URI=postgresql+psycopg://user:pass@host.docker.internal/orchestrator
     WFO_CORE_MCP_URL=http://host.docker.internal:8081/mcp
     BASE_URL=http://localhost:8080
-    AGENT_MODEL=openai:gpt-4o
+    AGENT_MODEL=openai:gpt-6.1-terra
     AGENT_API_KEY=<your key>
     OAUTH2_ACTIVE=false
     ```
