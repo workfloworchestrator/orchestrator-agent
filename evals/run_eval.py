@@ -327,7 +327,7 @@ def evaluate_model(
 
     if args.save_report:
         path = for_model(args.save_report, model_name)
-        path.write_bytes(EvaluationReportAdapter.dump_json(report, indent=2))
+        path.write_bytes(EvaluationReportAdapter.dump_json(report, indent=2) + b"\n")  # a committed file ends in one
         print(f"{model_name}: report written to {path}")
 
     if report.failures:
