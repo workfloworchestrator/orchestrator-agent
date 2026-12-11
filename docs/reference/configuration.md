@@ -21,11 +21,11 @@ See [Run the agent with your Orchestrator Core](../getting-started.md) for setup
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `AGENT_MODEL` | `openai:gpt-6.1-sol` | LLM in `provider:model` format |
+| `AGENT_MODEL` | `openai:gpt-6.1-terra` | LLM in `provider:model` format |
 | `AGENT_API_BASE` | *(none)* | Base URL of an OpenAI-compatible provider, or the Azure endpoint |
 | `AGENT_API_KEY` | *(none)* | API key for the provider |
 | `AGENT_API_VERSION` | *(none)* | API version for Azure OpenAI, for example `2024-12-01-preview` |
-| `AGENT_MODEL_SETTINGS` | `{}` | JSON object of [model settings](#model-settings) sent with every model request |
+| `AGENT_MODEL_SETTINGS` | `{"openai_reasoning_effort": "none"}` | JSON object of [model settings](#model-settings) sent with every model request |
 
 When `AGENT_API_BASE`, `AGENT_API_KEY` and `AGENT_API_VERSION` are all unset, the provider reads its own environment
 variable for the key, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. An `openai:` model is always built as an OpenAI
@@ -40,7 +40,8 @@ See [How to change the language model](../guides/own-llm.md) for examples and pr
 ### Model settings
 
 `AGENT_MODEL_SETTINGS` is a JSON object of pydantic-ai model settings. They are sent with every model request. Empty sends
-none, so the provider's defaults apply.
+none, so the provider's defaults apply. The default turns reasoning off: OpenAI's current models reason by default, and
+the Chat Completions API then refuses function tools. A model of another provider ignores the key.
 
 ```bash
 AGENT_MODEL_SETTINGS='{"temperature": 0.2, "thinking": "high", "max_tokens": 4096}'

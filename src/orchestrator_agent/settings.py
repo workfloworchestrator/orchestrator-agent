@@ -39,7 +39,7 @@ class AgentSettings(BaseSettings):
         description="Base URL of core's REST API, where a chat's export file is fetched from. "
         "Unset: the origin of WFO_CORE_MCP_URL.",
     )
-    AGENT_MODEL: str = Field(default="openai:gpt-6.1-sol", description="LLM model for the agent")
+    AGENT_MODEL: str = Field(default="openai:gpt-6.1-terra", description="LLM model for the agent")
     AGENT_API_BASE: str | None = Field(
         default=None, description="Custom base URL for the LLM provider (OpenAI-compatible or Azure endpoint)"
     )
@@ -48,7 +48,9 @@ class AgentSettings(BaseSettings):
         default=None, description="API version for Azure OpenAI (e.g. 2024-12-01-preview)"
     )
     AGENT_MODEL_SETTINGS: dict[str, Any] = Field(
-        default_factory=dict,
+        # OpenAI's current models reason by default, and Chat Completions then refuses function tools: the default
+        # model runs with reasoning off. Another provider's model ignores the key.
+        default_factory=lambda: {"openai_reasoning_effort": "none"},
         description="Settings passed to every model request, as a JSON object (e.g. "
         '\'{"temperature": 0.2, "thinking": "high", "max_tokens": 4096}\'). Keys are pydantic-ai '
         "model settings: the provider-independent ones (temperature, top_p, max_tokens, thinking, seed, timeout, ...) "

@@ -122,11 +122,11 @@ development setting.
 | `WFO_CORE_MCP_URL` | `http://localhost:8080/mcp` | URL of orchestrator-core's MCP server (serves the domain tools the agent calls) |
 | `WFO_CORE_API_URL` | *(derived)* | Base URL of core's REST API, where a chat's export file is fetched from. Unset: the origin of `WFO_CORE_MCP_URL` |
 | `BASE_URL` | `http://localhost:8080` | Public URL of this agent service |
-| `AGENT_MODEL` | `openai:gpt-6.1-sol` | LLM model in `provider:model` format |
+| `AGENT_MODEL` | `openai:gpt-6.1-terra` | LLM model in `provider:model` format |
 | `AGENT_API_BASE` | *(none)* | Custom base URL for the LLM provider (OpenAI-compatible) or Azure endpoint |
 | `AGENT_API_KEY` | *(none)* | API key for the LLM provider |
 | `AGENT_API_VERSION` | *(none)* | API version for Azure OpenAI (e.g. `2024-12-01-preview`) |
-| `AGENT_MODEL_SETTINGS` | `{}` | JSON object of model settings sent with every request, e.g. `{"temperature": 0.2, "thinking": "high"}`. See [Model settings](docs/reference/configuration.md#model-settings) |
+| `AGENT_MODEL_SETTINGS` | `{"openai_reasoning_effort": "none"}` | JSON object of model settings sent with every request, e.g. `{"temperature": 0.2, "thinking": "high"}`. See [Model settings](docs/reference/configuration.md#model-settings) |
 | `AGENT_DOMAIN_CONTEXT` | *(empty)* | Optional free-text domain knowledge appended to the agent system prompt (e.g. identifier conventions and their filter fields). Empty disables the section |
 | `OAUTH2_ACTIVE` | `true` | Enable OIDC authentication on incoming requests (via `oauth2_lib`) |
 | `OAUTH2_AUTHORIZATION_ACTIVE` | `true` | Enable request authorization through OPA when incoming authentication is on |
@@ -154,12 +154,12 @@ AGENT_MODEL=openai:llama3
 AGENT_API_BASE=http://localhost:11434/v1
 
 # LiteLLM proxy or other OpenAI-compatible endpoint
-AGENT_MODEL=openai:gpt-6.1-sol
+AGENT_MODEL=openai:gpt-6.1-terra
 AGENT_API_BASE=https://my-proxy.example.com/v1
 AGENT_API_KEY=sk-custom-key
 
 # Azure OpenAI
-AGENT_MODEL=azure:gpt-6.1-sol
+AGENT_MODEL=azure:gpt-6.1-terra
 AGENT_API_BASE=https://my-resource.openai.azure.com/
 AGENT_API_KEY=azure-api-key
 AGENT_API_VERSION=2024-12-01-preview

@@ -24,7 +24,7 @@ Then, from this folder (dependencies managed with [uv](https://docs.astral.sh/uv
 uv sync
 cp .env.example .env   # fill in the provider keys (gitignored). Real env vars win over .env.
 uv run python run_eval.py                    # full golden set, once per model whose key is set
-uv run python run_eval.py --models openai:gpt-6.1-sol   # one model
+uv run python run_eval.py --models openai:gpt-6.1-terra   # one model
 uv run python run_eval.py --cases fuzzy-search-nodes   # subset (smoke)
 uv run python run_eval.py --repeat 5         # every case five times, averaged per case
 uv run python run_eval.py --concurrency 8    # runs at once (default 4)
@@ -85,7 +85,7 @@ Kept out until needed, as custom evaluators when they come:
 
 **The committed baselines are one report per model**, a full report of a
 blessed run serialized with pydantic-evals' own `EvaluationReportAdapter`, with
-the model in the file name: `baseline_report.openai-gpt-6.1-sol.json`. Every
+the model in the file name: `baseline_report.openai-gpt-6.1-terra.json`. Every
 benchmark run compares each model against its own baseline per case, and says
 so when a model has none yet:
 

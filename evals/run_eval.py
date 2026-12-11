@@ -14,7 +14,7 @@ endpoint such as an open-weight model behind a LiteLLM proxy, its URL; it shows
 "no key" when one of them is unset. The model is built by the agent's own
 settings, the way the server would be configured.
 
-    uv run python run_eval.py [--models openai:gpt-6.1-sol] [--cases name1,name2] [--repeat 5] [--fail-under 0.8]
+    uv run python run_eval.py [--models openai:gpt-6.1-terra] [--cases name1,name2] [--repeat 5] [--fail-under 0.8]
 """
 
 import argparse
@@ -148,7 +148,7 @@ def task_for(agent: WFOAgent) -> Callable[[str], Awaitable[str]]:
 
 
 def for_model(path: Path, model: str) -> Path:
-    """``baseline_report.json`` for ``openai:gpt-6.1-sol`` is ``baseline_report.openai-gpt-6.1-sol.json``."""
+    """``baseline_report.json`` for ``openai:gpt-6.1-terra`` is ``baseline_report.openai-gpt-6.1-terra.json``."""
     return path.with_name(f"{path.stem}.{model.replace(':', '-').replace('/', '-')}{path.suffix}")
 
 

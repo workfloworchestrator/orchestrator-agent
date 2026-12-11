@@ -37,7 +37,7 @@ def test_an_openai_model_is_a_chat_model_even_without_custom_config():
     result = AgentSettings().create_model()  # the default model, as a deployment and the eval build it
     assert isinstance(result, OpenAIChatModel)
     assert isinstance(result._provider, OpenAIProvider)
-    assert result.model_name == "gpt-6.1-sol"
+    assert result.model_name == "gpt-6.1-terra"
 
 
 def test_create_model_returns_openai_model_when_both_set():
