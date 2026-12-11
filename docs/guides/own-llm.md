@@ -27,7 +27,7 @@ Also unset shell overrides for values you want `.env` to supply. Do not leave un
     usual API key variable, for example:
 
     ```shell
-    AGENT_MODEL=openai:gpt-4o
+    AGENT_MODEL=openai:gpt-6.1-sol
     OPENAI_API_KEY=sk-...
     ```
 
@@ -60,7 +60,7 @@ Also unset shell overrides for values you want `.env` to supply. Do not leave un
     Leave `AGENT_API_VERSION` unset, then configure:
 
     ```shell
-    AGENT_MODEL=openai:gpt-4o
+    AGENT_MODEL=openai:gpt-6.1-sol
     AGENT_API_BASE=https://my-proxy.example.com/v1
     AGENT_API_KEY=sk-custom-key
     ```
@@ -68,7 +68,7 @@ Also unset shell overrides for values you want `.env` to supply. Do not leave un
 === "Azure OpenAI"
 
     ```shell
-    AGENT_MODEL=azure:gpt-4o
+    AGENT_MODEL=azure:gpt-6.1-sol
     AGENT_API_BASE=https://my-resource.openai.azure.com/
     AGENT_API_KEY=azure-api-key
     AGENT_API_VERSION=2024-12-01-preview

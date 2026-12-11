@@ -39,7 +39,7 @@ class AgentSettings(BaseSettings):
         description="Base URL of core's REST API, where a chat's export file is fetched from. "
         "Unset: the origin of WFO_CORE_MCP_URL.",
     )
-    AGENT_MODEL: str = Field(default="openai:gpt-4o", description="LLM model for the agent")
+    AGENT_MODEL: str = Field(default="openai:gpt-6.1-sol", description="LLM model for the agent")
     AGENT_API_BASE: str | None = Field(
         default=None, description="Custom base URL for the LLM provider (OpenAI-compatible or Azure endpoint)"
     )
@@ -139,12 +139,15 @@ class AgentSettings(BaseSettings):
     def create_model(self) -> str | Model:
         """Create a pydantic-ai model from settings.
 
-        Returns the plain model string when no custom endpoint/key/version is configured.
-        When AGENT_API_BASE, AGENT_API_KEY, or AGENT_API_VERSION is set, constructs an
-        OpenAIChatModel with the appropriate provider (AzureProvider for ``azure:`` prefixed
-        models, OpenAIProvider otherwise).
+        An ``openai:`` model is always an OpenAIChatModel (Chat Completions), the key from AGENT_API_KEY or the
+        provider's own ``OPENAI_API_KEY``: what a deployment behind an endpoint and the eval run, so the default
+        is what is measured. The plain string would make pydantic-ai take the Responses API instead. Another
+        provider's model is returned as the plain string when no custom endpoint/key/version is configured;
+        when AGENT_API_BASE, AGENT_API_KEY, or AGENT_API_VERSION is set, it is an OpenAIChatModel too, with
+        the appropriate provider (AzureProvider for ``azure:`` prefixed models, OpenAIProvider otherwise).
         """
-        if self.AGENT_API_BASE is None and self.AGENT_API_KEY is None and self.AGENT_API_VERSION is None:
+        custom = (self.AGENT_API_BASE, self.AGENT_API_KEY, self.AGENT_API_VERSION) != (None, None, None)
+        if not custom and not self.AGENT_MODEL.startswith("openai:"):
             return self.AGENT_MODEL
 
         from pydantic_ai.models.openai import OpenAIChatModel
