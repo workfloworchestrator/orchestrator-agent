@@ -16,7 +16,7 @@
 The mirror of :mod:`charts`: a search returns structured rows
 (``SearchToolResponse.results`` — ``{entity_id, entity_type, title, score}``), so the row
 listing is rendered deterministically instead of letting the model hand-format it. This
-guarantees the row cap, an accurate "showing N of M", and that no row is silently dropped.
+guarantees the row cap (``RESULT_TABLE_ROW_CAP``), an accurate "showing N of M", and that no row is silently dropped.
 
 The MCP result is intentionally lightweight (title/type/id/score only), so the columns are
 ``Title`` and ``ID`` (plus ``Type`` when a search spans multiple entity types). The internal
@@ -37,8 +37,8 @@ from math import fsum
 from typing import Any
 
 from orchestrator_agent.rendering.charts import is_cumulative
+from orchestrator_agent.settings import agent_settings
 
-ROW_CAP = 10
 TOTAL_LABEL = "**Total**"
 
 
@@ -130,7 +130,8 @@ def search_to_markdown(payload: Any) -> str | None:
 
     show_type = len({str(row.get("entity_type")) for row in rows if row.get("entity_type")}) > 1
     headers = (["Type"] if show_type else []) + ["Title", "ID"]
-    shown = rows[:ROW_CAP]
+    cap = agent_settings.RESULT_TABLE_ROW_CAP
+    shown = rows[:cap]
 
     lines = [
         "| " + " | ".join(headers) + " |",
@@ -144,8 +145,8 @@ def search_to_markdown(payload: Any) -> str | None:
         lines.append("| " + " | ".join(cells) + " |")
 
     table = "\n".join(lines)
-    if len(rows) > ROW_CAP:
-        return f"{table}\n\n_Showing {ROW_CAP} of {len(rows)}._"
+    if len(rows) > cap:
+        return f"{table}\n\n_Showing {cap} of {len(rows)}._"
     if payload.get("has_more"):
         return f"{table}\n\n_Showing {len(rows)}; more available — narrow the search or raise the limit._"
     return table

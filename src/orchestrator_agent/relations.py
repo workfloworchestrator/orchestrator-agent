@@ -37,7 +37,7 @@ from orchestrator.core.types import SubscriptionLifecycle
 from pydantic_ai import ModelRetry
 from pydantic_ai.toolsets import FunctionToolset
 
-from orchestrator_agent.form_fill.widgets.source import api_base
+from orchestrator_agent.core_api import api_base
 from orchestrator_agent.mcp_client import _ContextVarBearerAuth
 from orchestrator_agent.settings import agent_settings
 from orchestrator_agent.tool_names import SUBSCRIPTION_RELATIONS_TOOL

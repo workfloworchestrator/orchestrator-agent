@@ -26,7 +26,7 @@ from __future__ import annotations
 import asyncio
 from collections import Counter, defaultdict
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -34,12 +34,14 @@ from uuid import UUID
 
 import structlog
 from orchestrator.core.db.models import AgentRunTable
+from pydantic_ai import DeferredToolResults
 from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import (
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     ModelMessage,
     PartDeltaEvent,
+    ToolCallPart,
     ToolReturnPart,
 )
 from pydantic_ai.run import AgentRunResultEvent
@@ -47,12 +49,15 @@ from sqlalchemy.orm import Session
 
 from orchestrator_agent.agent import new_deps
 from orchestrator_agent.artifacts import QueryArtifact, RenderedBlock, ToolArtifact
+from orchestrator_agent.form_fill import session as fs
+from orchestrator_agent.form_fill.pages import approval
+from orchestrator_agent.form_fill.start import answer, pending_start
 from orchestrator_agent.mcp_client import bind_outbound_token
 from orchestrator_agent.offload import off_loop
 from orchestrator_agent.persistence import dump_messages, load_messages
 from orchestrator_agent.scratch import SavedFile, Skipped, cut_down, file_line, not_saved_line, save_result
 from orchestrator_agent.settings import agent_settings
-from orchestrator_agent.state import FormInput, SearchState
+from orchestrator_agent.state import ApprovalStop, FormPhase, SearchState
 
 if TYPE_CHECKING:
     from orchestrator_agent.agent import WFOAgent
@@ -72,24 +77,69 @@ _INCOMPLETE_NOTE = (
 OnArtifact = Callable[[ToolReturnPart], Awaitable[None]]
 
 
-class ConversationLocks:
-    """One turn at a time per conversation.
+class _Gate:
+    """Who may run in one conversation: any number of shared turns, or one exclusive turn and nothing else.
 
-    The state is loaded, changed and snapshotted per request, and a caller may send two messages for one
-    conversation at once. A lock lives only while a turn of its conversation runs or waits.
-
-    A caller that gives up on a request (a timeout) and sends it again for the same conversation leaves the
-    first turn running: queueing the retry behind it makes it wait for an answer nobody reads any more. A
-    turn that ``supersede``s takes the place of the turns of its conversation that ask the same ``request``
-    and are still running or waiting: they are cancelled, and it starts as soon as they have unwound.
-
-    Only a retry supersedes. A conversation can legitimately have several different requests at once (a
-    planner that fans out in parallel shares one conversation between them); those do not cancel each other
-    but queue on the lock, one at a time, which keeps the conversation's memory consistent.
+    A waiting exclusive turn goes first: shared turns that arrive after it wait behind it, so a form is never starved
+    by a stream of parallel requests.
     """
 
     def __init__(self) -> None:
-        self._locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._changed = asyncio.Condition()
+        self._shared = 0
+        self._exclusive = False
+        self._waiting_exclusive = 0
+
+    @asynccontextmanager
+    async def shared(self) -> AsyncGenerator[None, None]:
+        async with self._changed:
+            await self._changed.wait_for(lambda: not self._exclusive and not self._waiting_exclusive)
+            self._shared += 1
+        try:
+            yield
+        finally:
+            async with self._changed:
+                self._shared -= 1
+                self._changed.notify_all()
+
+    @asynccontextmanager
+    async def exclusive(self) -> AsyncGenerator[None, None]:
+        async with self._changed:
+            self._waiting_exclusive += 1
+            try:
+                await self._changed.wait_for(lambda: not self._exclusive and not self._shared)
+            finally:
+                self._waiting_exclusive -= 1
+                self._changed.notify_all()
+            self._exclusive = True
+        try:
+            yield
+        finally:
+            async with self._changed:
+                self._exclusive = False
+                self._changed.notify_all()
+
+
+class ConversationLocks:
+    """Which turns of a conversation may run together.
+
+    The state is loaded, changed and snapshotted per request, and a caller may send several messages for one
+    conversation at once (a planner fanning out). Turns that only ask something run together (``shared``): each
+    merges what it adds to the conversation's memory when it saves (``PostgresStatePersistence.save_turn``). A turn
+    that continues an open form runs alone (``exclusive``): a form step must see the step before it. A
+    conversation's bookkeeping lives only while a turn of it runs or waits.
+
+    A caller that gives up on a request (a timeout) and sends it again for the same conversation leaves the
+    first turn running: making the retry wait for it means waiting for an answer nobody reads any more. A
+    turn that ``supersede``s takes the place of the turns of its conversation that ask the same ``request``
+    and are still running or waiting: they are cancelled, and it starts as soon as they have unwound.
+
+    Only a retry supersedes. A conversation can legitimately have several different requests at once; those do
+    not cancel each other.
+    """
+
+    def __init__(self) -> None:
+        self._gates: defaultdict[str, _Gate] = defaultdict(_Gate)
         self._users: Counter[str] = Counter()
         self._tasks: defaultdict[str, list[tuple[asyncio.Task[Any], str]]] = defaultdict(list)
 
@@ -99,22 +149,24 @@ class ConversationLocks:
 
     @asynccontextmanager
     async def turn(
-        self, conversation: str, *, supersede: bool = False, request: str = ""
+        self, conversation: str, *, supersede: bool = False, request: str = "", exclusive: bool = True
     ) -> AsyncGenerator[None, None]:
-        """Hold the conversation for one turn.
+        """Take part in the conversation for one turn; holding it alone when ``exclusive``.
 
         ``request`` is what the turn asks, in a form that is equal for a retry of the same request (see
         :func:`request_key`). With ``supersede``, the older turns of the conversation with an equal
-        ``request`` are cancelled; the others are queued behind.
+        ``request`` are cancelled; the others are left running. Without ``exclusive`` the turn takes no hold: it
+        takes ``shared`` or ``exclusive`` itself once it knows which it needs.
         """
         me = asyncio.current_task()
-        if supersede:
-            self._cancel_retried(conversation, me, request)
+        retried = self._cancel_retried(conversation, me, request) if supersede else []
         self._users[conversation] += 1
         if me is not None:
             self._tasks[conversation].append((me, request))
         try:
-            async with self._locks[conversation]:
+            if retried:  # the retry goes on once they are gone, so it starts from what they left
+                await asyncio.wait(retried)
+            async with self.exclusive(conversation) if exclusive else nullcontext():
                 yield
         finally:
             if me is not None:
@@ -122,10 +174,18 @@ class ConversationLocks:
             self._users[conversation] -= 1
             if not self._users[conversation]:
                 del self._users[conversation]
-                self._locks.pop(conversation, None)
+                self._gates.pop(conversation, None)
                 self._tasks.pop(conversation, None)
 
-    def _cancel_retried(self, conversation: str, me: asyncio.Task[Any] | None, request: str) -> None:
+    def shared(self, conversation: str) -> Any:
+        """Run alongside the conversation's other shared turns (inside ``turn``)."""
+        return self._gates[conversation].shared()
+
+    def exclusive(self, conversation: str) -> Any:
+        """Run alone in the conversation (inside ``turn``)."""
+        return self._gates[conversation].exclusive()
+
+    def _cancel_retried(self, conversation: str, me: asyncio.Task[Any] | None, request: str) -> list[asyncio.Task[Any]]:
         """Cancel the turns of ``conversation`` that run or wait on the same ``request``, other than the one of ``me``."""
         others = [(task, asked) for task, asked in self._tasks.get(conversation, []) if task is not me]
         retried = [task for task, asked in others if asked == request]
@@ -141,12 +201,13 @@ class ConversationLocks:
             )
         if len(others) > len(retried):
             logger.info(
-                "A newer request of the conversation asks something else than the running turn(s): queued behind them",
+                "A newer request of the conversation asks something else than the running turn(s): left running",
                 conversation=conversation,
-                decision="queued",
+                decision="kept",
                 reason="a different request text: not a retry, so the older turns keep running",
-                queued_behind=len(others) - len(retried),
+                running=len(others) - len(retried),
             )
+        return retried
 
 
 def request_key(text: str | None) -> str:
@@ -162,6 +223,31 @@ class RunIncompleteError(Exception):
         self.reason = reason
 
 
+def waiting_start(state: SearchState | None) -> tuple[ToolCallPart, ApprovalStop] | None:
+    """The start a conversation waits on, with what a person is shown to approve; None when it waits on none."""
+    if state is None or (session := state.form_fill) is None or session.status != FormPhase.CONFIRMING:
+        return None
+    call = pending_start(load_messages(state.message_history) or [])
+    return (call, approval(session)) if call is not None else None
+
+
+def settle(
+    state: SearchState, call: ToolCallPart, read: tuple[DeferredToolResults | None, bool], words: str
+) -> DeferredToolResults | None:
+    """The person's decision on the waiting start, to go on with (``run_turn``'s ``approval``); None for none.
+
+    ``read`` is the decision as the client carried it. When it carried none, ``words`` the person sent
+    instead decline the start for now. An outright rejection closes the form here, in code.
+    """
+    decided, rejected = read
+    if decided is None and words:
+        decided, rejected = answer(call, False, words)
+    if rejected and state.form_fill is not None:
+        fs.close(state.form_fill)
+        state.form_fill = None
+    return decided
+
+
 async def run_turn(
     agent: "WFOAgent",
     db_session: Session,
@@ -172,19 +258,19 @@ async def run_turn(
     prior_state: SearchState | None,
     user_input: str,
     hitl: bool,
-    form_input: FormInput | None,
     auth_token: str | None,
     on_artifact: OnArtifact | None = None,
+    approval: DeferredToolResults | None = None,
     scratch: Path | None = None,
     deadline: float | None = None,
 ) -> tuple[SearchState, str]:
     """Run the agent for one turn of ``thread``; the run's state and its answer.
 
     The run is recorded, the conversation's earlier turns are replayed as its message history, and its
-    open form is continued with ``form_input`` (the human's response to the pending stop, if the request
-    carried one). ``hitl`` says the caller can show a person a stop: a form needs it. The answer is the
-    agent's prose plus the deterministically rendered chart/table blocks; a form-fill reply is on the
-    state (``form_reply``). The caller snapshots the state, after recording a stop on it.
+    open form is continued. ``hitl`` says the caller can show a person an approval: a start needs one, and the
+    caller shows it when the run stops for it. ``approval`` is the person's decision on the start the thread
+    waits on: the run then goes on from that call, without a new message. The answer is the agent's prose
+    plus the deterministically rendered chart/table blocks. The caller snapshots the state.
 
     ``scratch`` is the conversation's scratch folder (see :mod:`orchestrator_agent.scratch`; its name is the
     conversation's id): the rows of the final tool round are saved there, and the answer names the files.
@@ -200,14 +286,13 @@ async def run_turn(
 
     deps.state.hitl = hitl
     deps.state.form_fill = prior_state.form_fill if prior_state is not None else None
-    deps.state.form_input = form_input
     # The memory the turn is snapshotted with when the run ends without a result of its own (see ``_run_model``).
     deps.state.message_history = list(prior_state.message_history) if prior_state is not None else []
     # Multi-turn memory: the caller only needs to send the latest user turn.
     message_history = await off_loop(load_messages, prior_state.message_history if prior_state else [])
 
     with bind_outbound_token(auth_token):
-        output = await _run_model(agent, user_input, deps, message_history, on_artifact, scratch, deadline)
+        output = await _run_model(agent, user_input, deps, message_history, on_artifact, approval, scratch, deadline)
     return deps.state, output
 
 
@@ -261,10 +346,17 @@ async def _stream(
     message_history: list[ModelMessage] | None,
     on_artifact: OnArtifact | None,
     tool_rounds: _ToolRounds,
+    approval: DeferredToolResults | None = None,
 ) -> str:
-    """Stream the run's events: artifacts go out as they happen, results are noted in ``tool_rounds``; the prose."""
+    """Stream the run's events: artifacts go out as they happen, results are noted in ``tool_rounds``; the prose.
+
+    With an ``approval`` the run goes on from the start call the thread waits on, without a new prompt.
+    """
     final_output = ""
-    async with agent.run_stream_events(user_input, deps=deps, message_history=message_history) as events:
+    prompt = None if approval is not None else user_input
+    async with agent.run_stream_events(
+        prompt, deps=deps, message_history=message_history, deferred_tool_results=approval
+    ) as events:
         async for event in events:
             match event:
                 case FunctionToolCallEvent():
@@ -278,6 +370,7 @@ async def _stream(
                 case AgentRunResultEvent():
                     final_output = str(event.result.output)
                     deps.state.message_history = await off_loop(dump_messages, event.result.all_messages())
+                    deps.state.turn_messages = await off_loop(dump_messages, event.result.new_messages())
                 case PartDeltaEvent():
                     pass
                 case _:
@@ -291,6 +384,7 @@ async def _run_model(
     deps: Any,
     message_history: list[ModelMessage] | None,
     on_artifact: OnArtifact | None,
+    approval: DeferredToolResults | None = None,
     scratch: Path | None = None,
     deadline: float | None = None,
 ) -> str:
@@ -309,7 +403,7 @@ async def _run_model(
     limit = asyncio.timeout(deadline)
     try:
         async with limit:
-            final_output = await _stream(agent, user_input, deps, message_history, on_artifact, tool_rounds)
+            final_output = await _stream(agent, user_input, deps, message_history, on_artifact, tool_rounds, approval)
     except UnexpectedModelBehavior as exc:
         logger.warning("Agent run ended without an answer: the model returned nothing usable", error=str(exc))
         stopped = "the model returned no usable answer"
@@ -380,4 +474,13 @@ async def _save(scratch: Path | None, part: ToolReturnPart) -> SavedFile | Skipp
         return None
 
 
-__all__ = ["NO_RESULTS", "ConversationLocks", "OnArtifact", "RunIncompleteError", "request_key", "run_turn"]
+__all__ = [
+    "NO_RESULTS",
+    "ConversationLocks",
+    "OnArtifact",
+    "RunIncompleteError",
+    "request_key",
+    "run_turn",
+    "settle",
+    "waiting_start",
+]

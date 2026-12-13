@@ -13,8 +13,8 @@
 
 """What the user is looking at, for the model: a short hint plus a ``current_page`` tool.
 
-The UI reports the page as typed values (``orchestrator_agent.page``). This capability turns them into text, and
-the model only ever reads text written here: server-written sentences with enum labels, integers and UUIDs filled in.
+The UI reports the page as typed values (``orchestrator_agent.page``). The hint uses server-written sentences
+with enum labels, integers and UUIDs filled in. The workflow key is data returned by ``current_page`` only.
 
 The capability is not part of the agent: the AG-UI worker adds it to a run only when that turn carries a valid
 ``wfo_page`` entry. Other callers (A2A, LibreChat, completions, MCP) and turns without a page never load it. When a
@@ -81,7 +81,7 @@ the order here. Otherwise use the single `get_*` tools (`get_subscription_domain
 search index. For a running process use `get_process_status` (the index is only updated when a process exits)."""
 
 
-def describe(page: WfoPage, view: PageView | None, *, form_fill: bool = False) -> str:
+def describe(page: WfoPage, view: PageView | None) -> str:
     """The hint for the model: server-written, with only enum labels, integers and UUIDs from the client."""
     if page.page in _DETAILS:
         what = f"The user is viewing a {_DETAILS[page.page]}"
@@ -98,14 +98,13 @@ def describe(page: WfoPage, view: PageView | None, *, form_fill: bool = False) -
         what = f"The user is on the {_OTHER[page.page]}"
     text = f"{what}."
     if page.form is not None:
-        # The workflow's key comes from the client: it is data for ``current_page`` and the handoff, never a word of
-        # the hint. The handoff takes the open form's workflow itself, so the model has no key to guess.
         text += " A start form is open"
         if page.form.subscription_id is not None:
             text += f" on subscription {page.form.subscription_id}"
-        text += "."
-        if form_fill:
-            text += f" To help fill it, call `{START_WORKFLOW_FORM_TOOL}` with no arguments."
+        text += (
+            f". To open this form in chat, call `{CURRENT_PAGE_TOOL}` first, then `{START_WORKFLOW_FORM_TOOL}`"
+            " with `form.workflow` as `workflow_key` and `form.subscriptionId` as `subscription_id` when present."
+        )
     if page.visible:
         text += f" For 'this', 'these' or 'the first one', call `{CURRENT_PAGE_TOOL}`."
     if view is not None:
@@ -161,11 +160,7 @@ class PageContext(AbstractCapability[Any]):
         def page_hint(ctx: RunContext[Any]) -> InstructionPart:
             state = _state(ctx)
             page = getattr(state, "page", None)
-            content = (
-                describe(page, getattr(state, "page_view", None), form_fill=bool(getattr(state, "hitl", False)))
-                if page is not None
-                else ""
-            )
+            content = describe(page, getattr(state, "page_view", None)) if page is not None else ""
             return InstructionPart(content=content, name=PART_NAME, on_change="append")
 
         return page_hint

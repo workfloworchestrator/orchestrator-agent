@@ -142,7 +142,6 @@ async def _history_load(monkeypatch: pytest.MonkeyPatch, heavy: Callable[[], Any
         prior_state=SearchState(message_history=[{"kind": "request", "parts": []}]),
         user_input="q",
         hitl=False,
-        form_input=None,
         auth_token=None,
     )
 

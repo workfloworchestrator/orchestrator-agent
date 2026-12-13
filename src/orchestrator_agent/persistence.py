@@ -11,11 +11,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, cast
 from uuid import UUID
+from weakref import WeakValueDictionary
 
 from orchestrator.core.db.models import AgentRunTable, GraphSnapshotTable
 from pydantic import ValidationError
@@ -27,7 +29,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 from pydantic_core import to_json
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.orm import Session
 from structlog import get_logger
 
@@ -155,7 +157,9 @@ def _latest_per_thread(agent_types: Sequence[str] | None = None) -> Any:
         )
         .join(AgentRunTable, GraphSnapshotTable.run_id == AgentRunTable.run_id)
         .distinct(AgentRunTable.thread_id)
-        .order_by(AgentRunTable.thread_id, AgentRunTable.created_at.desc(), GraphSnapshotTable.sequence_number.desc())
+        .order_by(
+            AgentRunTable.thread_id, GraphSnapshotTable.created_at.desc(), GraphSnapshotTable.sequence_number.desc()
+        )
     )
     if agent_types is not None:
         stmt = stmt.where(AgentRunTable.agent_type.in_(list(agent_types)))
@@ -215,9 +219,36 @@ def delete_thread(session: Session, thread_id: str) -> int:
     return int(getattr(result, "rowcount", 0) or 0)
 
 
+# The state a turn may change besides its messages; ``merge_turn`` takes each from the turn only when it changed it.
+_MERGED_FIELDS = ("query_id", "query", "pending_filters", "owner", "form_fill")
+
+
+def merge_turn(base: SearchState | None, own: SearchState, latest: SearchState) -> SearchState:
+    """A turn's state merged into the thread's ``latest``, which moved on from the ``base`` the turn started from.
+
+    The history is the latest one with this turn's own messages (``turn_messages``, what its run produced) after
+    it: both turns' exchanges stay, each whole (a prompt, its tool calls and results, the answer). Every other field
+    keeps the latest value unless this turn changed it (it ran a query, opened or continued a form).
+    """
+    start = base or SearchState()
+    changed = {name: getattr(own, name) for name in _MERGED_FIELDS if getattr(own, name) != getattr(start, name)}
+    history = list(latest.message_history) + list(own.turn_messages)
+    return latest.model_copy(
+        update=changed | {"message_history": history, "run_id": own.run_id, "user_input": own.user_input}
+    )
+
+
 def snapshot_data(state: SearchState, sequence: int) -> dict[str, Any]:
     """What a snapshot stores: the state as JSON, with its sequence number. CPU-bound for a long history."""
     return {"state": state.model_dump(mode="json"), "sequence": sequence}
+
+
+# How often a save asks again for the thread's database lock while a turn on another pod holds it.
+SAVE_LOCK_POLL_SECONDS = 0.05
+
+# The threads that a turn of this process is saving: turns of one thread on one event loop take turns here, so none
+# of them waits on the database lock (which would block the loop, and with it the turn holding the lock).
+_saving: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
 class PostgresStatePersistence:
@@ -244,6 +275,9 @@ class PostgresStatePersistence:
             run_id=self.run_id,
             sequence_number=self._sequence_counter,
             snapshot_data=await off_loop(snapshot_data, state, self._sequence_counter),
+            # The moment of the write, not the transaction's start (``current_timestamp``): the newest snapshot is
+            # the thread's state, and turns of one thread that run at once save in an order of their own.
+            created_at=func.clock_timestamp(),
         )
 
         self.session.add(db_snapshot)
@@ -256,6 +290,53 @@ class PostgresStatePersistence:
         )
 
         self._sequence_counter += 1
+
+    async def save_turn(self, state: SearchState, base: "StoredThread | None") -> SearchState:
+        """Snapshot the state a turn ended with, on top of whatever the thread saved since the turn loaded ``base``.
+
+        Turns of one conversation may run at once (a planner fans out). Each started from the state it loaded; one
+        that finished in between saved its own. The save holds the thread's advisory lock for the rest of the
+        transaction (across pods: one database), reloads the thread, and when it moved on merges this turn into it
+        (see ``merge_turn``) instead of writing over it. The caller commits, which releases the lock.
+
+        The session is synchronous, so the lock is never waited for in the database: turns of this process queue
+        on an asyncio lock first, and a turn on another pod is waited out by asking again (``pg_try_advisory``).
+        """
+        local = _saving.setdefault(self.thread_id, asyncio.Lock())
+        async with local:
+            await self._lock_thread()
+            return await self._save_merged(state, base)
+
+    async def _lock_thread(self) -> None:
+        """Take the thread's advisory lock for the rest of the transaction, without blocking the event loop."""
+        statement = text("SELECT pg_try_advisory_xact_lock(hashtextextended(:thread, 0))")
+        while not self.session.execute(statement, {"thread": self.thread_id}).scalar():
+            await asyncio.sleep(SAVE_LOCK_POLL_SECONDS)
+
+    def _saved_at(self) -> datetime | None:
+        """When the thread's newest snapshot was written; None when it has none. Cheap: no state is read."""
+        stmt = (
+            select(GraphSnapshotTable.created_at)
+            .join(AgentRunTable, GraphSnapshotTable.run_id == AgentRunTable.run_id)
+            .where(AgentRunTable.thread_id == self.thread_id)
+            .order_by(GraphSnapshotTable.created_at.desc(), GraphSnapshotTable.sequence_number.desc())
+            .limit(1)
+        )
+        return self.session.execute(stmt).scalar_one_or_none()
+
+    async def _save_merged(self, state: SearchState, base: "StoredThread | None") -> SearchState:
+        saved_at = self._saved_at()
+        moved_on = saved_at is not None and (base is None or saved_at != base.updated_at)
+        latest = await self.load_thread() if moved_on else None  # the whole state only when there is a merge to do
+        merged = merge_turn(base.state if base else None, state, latest.state) if latest is not None else state
+        if latest is not None:
+            logger.info(
+                "Another turn of the thread saved while this one ran: merged on top of it",
+                thread_id=self.thread_id,
+                run_id=str(self.run_id),
+            )
+        await self.snapshot(merged)
+        return merged
 
     async def load_state(self) -> SearchState | None:
         """Load the most recent state for this thread.
@@ -272,7 +353,7 @@ class PostgresStatePersistence:
             select(GraphSnapshotTable, AgentRunTable.agent_type)
             .join(AgentRunTable, GraphSnapshotTable.run_id == AgentRunTable.run_id)
             .where(AgentRunTable.thread_id == self.thread_id)
-            .order_by(AgentRunTable.created_at.desc(), GraphSnapshotTable.sequence_number.desc())
+            .order_by(GraphSnapshotTable.created_at.desc(), GraphSnapshotTable.sequence_number.desc())
             .limit(1)
         )
 

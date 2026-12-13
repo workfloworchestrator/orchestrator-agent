@@ -14,22 +14,22 @@ See [Run the agent with your Orchestrator Core](../getting-started.md) for setup
 | --- | --- | --- |
 | `DATABASE_URI` | *(required)* | PostgreSQL connection URI for the WFO database. Prefer the explicit `postgresql+psycopg://` scheme. A bare `postgresql://` also selects psycopg with the SQLAlchemy 2.1 version locked on `main` |
 | `WFO_CORE_MCP_URL` | `http://localhost:8080/mcp` | URL of the Orchestrator Core MCP server that serves the domain tools the agent calls |
-| `WFO_CORE_API_URL` | *(derived)* | Base URL for a form field's relative `optionsSource.url` and for Core export downloads. When unset, uses the origin of `WFO_CORE_MCP_URL` |
-| `WFO_OPTIONS_HOSTS` | `[]` | Additional hosts allowed for absolute form-option URLs. Supply a JSON list, for example `["inventory.example.com:8443"]`. Entries match the URL's host and port exactly; allowed destinations receive the run's bearer token or fallback service token |
+| `WFO_CORE_API_URL` | *(derived)* | Base URL of Core's REST API, where a chat's export file is fetched from. When unset, uses the origin of `WFO_CORE_MCP_URL` |
 | `BASE_URL` | `http://localhost:8080` | Public URL of the agent, advertised in the A2A agent card |
 
 ## Model
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `AGENT_MODEL` | `openai:gpt-4o` | LLM in `provider:model` format |
+| `AGENT_MODEL` | `openai:gpt-6.1-terra` | LLM in `provider:model` format |
 | `AGENT_API_BASE` | *(none)* | Base URL of an OpenAI-compatible provider, or the Azure endpoint |
 | `AGENT_API_KEY` | *(none)* | API key for the provider |
 | `AGENT_API_VERSION` | *(none)* | API version for Azure OpenAI, for example `2024-12-01-preview` |
-| `AGENT_MODEL_SETTINGS` | `{}` | JSON object of [model settings](#model-settings) sent with every model request |
+| `AGENT_MODEL_SETTINGS` | `{"openai_reasoning_effort": "none"}` | JSON object of [model settings](#model-settings) sent with every model request |
 
 When `AGENT_API_BASE`, `AGENT_API_KEY` and `AGENT_API_VERSION` are all unset, the provider reads its own environment
-variable for the key, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`.
+variable for the key, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. An `openai:` model is always built as an OpenAI
+chat model, the same way as behind a custom endpoint, so the default runs what the eval measures.
 
 When one of them is set, the `azure:` prefix in `AGENT_MODEL`, or a set `AGENT_API_VERSION`, selects the Azure OpenAI
 provider. Otherwise the custom path always constructs an OpenAI chat model, even if `AGENT_MODEL` names another
@@ -39,9 +39,9 @@ See [How to change the language model](../guides/own-llm.md) for examples and pr
 
 ### Model settings
 
-`AGENT_MODEL_SETTINGS` is a JSON object of pydantic-ai model settings. They are sent with every model request: the
-agent's, and the one that reads a person's typed answers for a workflow form. Empty sends none, so the provider's
-defaults apply.
+`AGENT_MODEL_SETTINGS` is a JSON object of pydantic-ai model settings. They are sent with every model request. Empty sends
+none, so the provider's defaults apply. The default turns reasoning off: OpenAI's current models reason by default, and
+the Chat Completions API then refuses function tools. A model of another provider ignores the key.
 
 ```bash
 AGENT_MODEL_SETTINGS='{"temperature": 0.2, "thinking": "high", "max_tokens": 4096}'
@@ -82,6 +82,7 @@ See [Add domain context](../guides/domain-context.md).
 | Variable | Default | Description |
 | --- | --- | --- |
 | `LANGFUSE_ENABLED` | `false` | Send OpenTelemetry traces to Langfuse. Needs the `langfuse` extra and `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` and `LANGFUSE_HOST` |
+| `OTEL_ENABLED` | `false` | Export OpenTelemetry traces over OTLP, for example to a collector. Needs the `otel` extra (the `langfuse` extra contains the same packages) and is configured by the standard `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` variables. Ignored with a warning when `LANGFUSE_ENABLED` is set |
 
 See [How to configure authentication and authorization](../guides/secure-agent.md) and [How to trace the agent](../guides/tracing.md).
 
@@ -92,6 +93,12 @@ See [How to configure authentication and authorization](../guides/secure-agent.m
 | `WEB_CONCURRENCY` | `1` | Number of uvicorn worker processes. Read by uvicorn itself, so it applies to the container's default command and to `uvicorn orchestrator_agent.app:app` alike; `--workers` overrides it. The default is one process because of the in-memory state listed under [Worker processes](runtime.md#worker-processes): read it before you raise it |
 | `EVENT_LOOP_STALL_SECONDS` | `5` | Log a warning with the stack of the blocking code when the event loop of a process has not turned for this many seconds, and again for every further period the block lasts. `0` turns the watchdog off. See [Concurrency and the event loop](runtime.md#concurrency-and-the-event-loop) |
 | `A2A_TASK_DEADLINE_SECONDS` | `540` | The longest an A2A task may run. At the limit the run is cancelled and the task ends with the tool results gathered so far, marked as incomplete; with none it fails. Keep it below the caller's timeout (kagent's remote-agent tool waits 600 s). `0` turns the limit off. See [Cancellation and time limit](runtime.md#cancellation-and-time-limit) |
+
+## Result tables
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `RESULT_TABLE_ROW_CAP` | `50` | The most rows of a search result the reply shows in its table; a longer result is cut off with a `_Showing N of M._` note (the rows are still saved to the scratch file when that is on). Set it high enough for a caller to narrow a result down by title. Grouped aggregations are not capped |
 
 ## Conversation scratch space
 
@@ -116,6 +123,5 @@ repository, and [Connect LibreChat](../guides/librechat.md) walks through it.
 | `endpoints.custom[].models.default` | `['wfo']` | The one model id the agent serves |
 | `endpoints.custom[].titleConvo` | `false` | Otherwise LibreChat asks the agent for a chat title before the first answer |
 | `endpoints.custom[].headers.X-Conversation-Id` | `'{% raw %}{{LIBRECHAT_BODY_CONVERSATIONID}}{% endraw %}'` | The agent keeps a conversation's memory and its open form under this id |
-| `endpoints.custom[].headers.X-Agent-Client` | `'librechat'` | Required: the agent opens a workflow form only for a caller that identifies itself as LibreChat |
+| `modelSpecs.list[].askUserQuestion` | `true` | Offers the ask-user tool to the agent, which shows the approval of a workflow start. Without it a form is prepared, not started. Needs LibreChat 0.8.8 or later |
 | `endpoints.custom[].headers.Authorization` | `'Bearer {% raw %}{{LIBRECHAT_OPENID_ACCESS_TOKEN}}{% endraw %}'` | Forwards the signed-in user's token to Core, independently of the inbound and service-account authentication toggles. Required to pass the agent's inbound check when `OAUTH2_ACTIVE=true` |
-| `modelSpecs.list[].askUserQuestion` | `true` | Offers the ask-user tool to the agent. Without it no workflow form is opened. Needs LibreChat 0.8.8 or later |

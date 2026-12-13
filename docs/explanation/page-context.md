@@ -17,16 +17,20 @@ the scope of the question and leaves access decisions with Core.
 
 For "which of these failed?", the agent can look up the visible workflow runs in one search if Core supports
 search by entity IDs. It can also look up rows individually, including running processes and records that have yet
-to reach the search index. On a start form, the form-fill handoff can use the workflow and subscription already
-open in the UI. The workflow still goes through Core's catalogue check and the usual approval flow.
+to reach the search index.
+
+When the user asks to fill the form on screen, the agent calls `current_page` to read the workflow key and
+optional subscription ID. It passes those values to `start_workflow_form`, which checks the key against Core's
+catalogue. The agent then fills the form with the user, page by page. Navigating to another screen leaves the
+chat's form open. Starting the workflow requires the user's [approval](../reference/endpoints.md#workflow-interrupts).
 
 ## Only typed values cross the boundary
 
 A URL or search box can contain arbitrary text. Passing that text into the model's instructions would create a
 prompt-injection risk even if all the user did was follow a link. The UI builds the page entry from loaded data, and
 the agent validates it against a schema of constrained values. The hint uses wording written by the agent, filled
-in with values such as the page kind and a UUID. The workflow key stays in the validated page data, where the
-form-fill handoff can use it directly.
+in with values such as the page kind and a UUID. The workflow key stays in the validated data returned by
+`current_page`, outside the hint.
 
 ## A short hint, and a tool for the rest
 

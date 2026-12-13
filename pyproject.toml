@@ -6,7 +6,7 @@ license = "Apache-2.0"
 requires-python = ">=3.11,<3.14"
 dependencies = [
     "orchestrator-core>=5.7.0a3",
-    "pydantic-forms>=2.10.0",  # core's form types the skill reads, and the option sources its fields declare
+    "pydantic-forms>=2.10.1",  # core's form types the skill reads, and the option sources its fields declare
     "pydantic-ai-slim[mcp]>=2.60,<3",  # 2.60: MCPToolset `auth` as a function of the run, so each run gets its own session
     "ag-ui-protocol>=1.0.0,<2",  # interrupts (``RunFinishedEvent.outcome``, ``RunAgentInput.resume``): the AG-UI human-in-the-loop
     "a2a-sdk[http-server]>=1.1.5,<2",
@@ -20,10 +20,18 @@ dependencies = [
 
 [project.optional-dependencies]
 langfuse = ["langfuse>=3.0.0"]
+# Plain OTLP export (OTEL_ENABLED): to a collector or any OTLP/HTTP backend, without Langfuse. The langfuse extra
+# pulls in the same two packages, so an install with either extra supports this mode.
+otel = [
+    "opentelemetry-sdk>=1.30",
+    "opentelemetry-exporter-otlp-proto-http>=1.30",
+]
 
 [dependency-groups]
 dev = [
     "mypy>=1.9",
+    "opentelemetry-sdk>=1.30",  # the OTEL_ENABLED tests run a real provider and exporter; the otel extra is not installed in CI
+    "opentelemetry-exporter-otlp-proto-http>=1.30",
     "pre-commit>=4.2.0",
     "pytest>=9.0.3",
     "pytest-asyncio>=0.24",
@@ -98,7 +106,6 @@ known-first-party = ["orchestrator_agent"]
 norecursedirs = ".git build dist *.egg __pycache__ .cache .venv"
 testpaths = ["tests"]
 asyncio_mode = "auto"
-markers = ["integration: needs the orchestrator-core stack of tests/integration (WFO_INTEGRATION_CORE_URL)"]
 
 [tool.mypy]
 exclude = "(venv|.venv|demos)"
@@ -141,3 +148,8 @@ override-dependencies = [
     "pydantic[email]>=2.13,<2.14",  # the extra pydantic-forms needs; an override drops extras it does not name
     "pydantic-settings>=2.15.0,<2.16",
 ]
+
+# TEMPORARY, remove on the release of orchestrator-core 5.7.0a4 and require ">=5.7.0a4" instead: core's main at the
+# merge of the form option tools (#2134). The same commit is CORE_REF in evals/docker-compose.yml.
+[tool.uv.sources]
+orchestrator-core = { url = "https://github.com/workfloworchestrator/orchestrator-core/archive/079668314b7a8d92e0eb97b62cffde3bad93714c.tar.gz" }

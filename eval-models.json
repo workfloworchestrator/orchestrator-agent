@@ -1,7 +1,6 @@
 [
-  "openai:gpt-4o-mini",
-  "anthropic:claude-haiku-5-5",
-  "anthropic:claude-opus-5-5",
-  "agent:Qwen3.8-27B-FP8",
-  "agent:Qwen3.8-Flash-Next-NVFP4"
+  {"model": "openai:gpt-6.1-terra", "api_key": "OPENAI_API_KEY", "settings": {"openai_reasoning_effort": "none"}},
+  {"model": "anthropic:claude-haiku-5-5", "api_key": "ANTHROPIC_API_KEY"},
+  {"model": "anthropic:claude-opus-5-5", "api_key": "ANTHROPIC_API_KEY"},
+  {"model": "unsloth/Qwen3.8-27B-NVFP4", "api_key": "WILLMA_API_KEY", "api_base": "WILLMA_API_BASE"}
 ]
