@@ -22,6 +22,13 @@ message ``sleep <seconds>`` holds its turn open that long after recording it, so
 concurrent send can be tried. A message ``reject`` answers with an event the A2A SDK refuses while the run goes on, so
 the SDK fails the task under the run and the runtime stops the run: a turn kagent never sees a settled end for.
 
+A message ``approve`` ends its turn as the agent ends one that waits for the approval of a workflow start: in
+``input-required``, with kagent's HITL ``tool_approval_request`` (``adapters.a2a.kagent.request``) for a
+``start_workflow`` call, so kagent can be seen to show the approval and to answer it on the same task. A message that
+activates kagent's HITL extension or carries metadata adds a ``hitl:`` line: whether the extension is in the request's
+``requested_extensions``, the task id, and the shape of the message metadata (its keys, each leaf value given only as
+its type), so a ``tool_approval_response`` is seen arriving without anything it holds being written.
+
 The claims tell the person's token from a platform credential: a bearer the gateway or router stamps carries kagent's
 issuer, not the person's OIDC provider. Only those three claims are written, each cut to 200 characters; never the
 token, its signature or any other claim. A bearer that is not a readable JWT is logged as ``claims=unreadable``.
@@ -42,10 +49,16 @@ import structlog
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.events import EventQueue
 from a2a.types import a2a_pb2
+from google.protobuf import json_format
+from pydantic_ai.messages import ToolCallPart
 
+from orchestrator_agent.adapters.a2a.kagent import HITL_EXTENSION_URI, request
+from orchestrator_agent.form_fill.start import question
 from orchestrator_agent.offload import off_loop
 from orchestrator_agent.settings import agent_settings
+from orchestrator_agent.state import ApprovalStop
 from orchestrator_agent.substrate.lifespan import create_substrate_app
+from orchestrator_agent.tool_names import START_WORKFLOW_TOOL
 
 logger = structlog.get_logger(__name__)
 
@@ -55,6 +68,10 @@ SLEEP_MESSAGE = re.compile(r"sleep (\d+(?:\.\d+)?)")
 REJECT_MESSAGE = "reject"
 # How long a rejected turn would go on; the runtime stops it as soon as the SDK has refused its event.
 REJECT_HOLD_SECONDS = 60.0
+APPROVE_MESSAGE = "approve"
+# The start the gate asks kagent to show for approval: the shape the agent sends, for a workflow no one can start.
+GATE_START = ToolCallPart(START_WORKFLOW_TOOL, {}, tool_call_id="gate-start")
+GATE_APPROVAL = ApprovalStop(workflow_key="gate_check")
 BEARER_PREFIX = "Bearer "
 # The only claims of a bearer the gate writes, each cut to CLAIM_LENGTH characters.
 LOGGED_CLAIMS = ("iss", "aud", "azp")
@@ -100,6 +117,37 @@ def _header_line(headers: Mapping[str, str]) -> str:
     return f"{line} {_claims(authorization.removeprefix(BEARER_PREFIX).strip())}" if bearer else line
 
 
+def _shape(value: object) -> object:
+    """``value`` with its keys (sorted) and nesting kept and each leaf replaced by its type's name: never what it holds."""
+    match value:
+        case dict():
+            return {str(key): _shape(item) for key, item in sorted(value.items())}
+        case list():
+            return [_shape(item) for item in value]
+        case _:
+            return type(value).__name__
+
+
+def _hitl_line(context: RequestContext) -> str | None:
+    """Whether the call activated kagent's HITL extension, the task id and the metadata's shape; None for neither."""
+    requested = HITL_EXTENSION_URI in context.requested_extensions
+    metadata = json_format.MessageToDict(context.message.metadata) if context.message is not None else {}
+    if not requested and not metadata:
+        return None
+    return f"hitl: extension={requested} task={context.task_id!r} metadata={_shape(metadata)}"
+
+
+def _approval_request(context: RequestContext) -> a2a_pb2.TaskStatusUpdateEvent:
+    """The pause that asks kagent to show a workflow start for approval, as the agent's A2A adapter sends it."""
+    metadata = request(GATE_START, GATE_APPROVAL)
+    message = a2a_pb2.Message(
+        message_id=str(uuid4()), role=a2a_pb2.ROLE_AGENT, parts=[a2a_pb2.Part(text=question(GATE_APPROVAL))]
+    )
+    json_format.ParseDict(metadata, message.metadata)
+    message.extensions.extend(metadata)  # a payload sits under the URI of the extension that defines it
+    return _status(context, a2a_pb2.TASK_STATE_INPUT_REQUIRED, message)
+
+
 async def _probe(target: str) -> str:
     """Whether a TCP connection to ``host:port`` opens within the timeout; never raises."""
     host, _, port = target.rpartition(":")
@@ -133,7 +181,8 @@ class EchoExecutor(AgentExecutor):
         targets = [target.strip() for target in os.environ.get(PROBE_HOSTS_ENV, "").split(",") if target.strip()]
         probes = await asyncio.gather(*map(_probe, targets))
         text = context.get_user_input()
-        lines = [f"message: {_one_line(text)}", _header_line(headers), *probes]
+        hitl = _hitl_line(context)
+        lines = [f"message: {_one_line(text)}", _header_line(headers), *([hitl] if hitl else []), *probes]
         count = await off_loop(_append, agent_settings.SUBSTRATE_DATA_DIR / "gate" / "log.txt", lines)
         logger.info("gate message recorded", lines=count)
         if sleep := SLEEP_MESSAGE.fullmatch(text.strip()):
@@ -143,6 +192,9 @@ class EchoExecutor(AgentExecutor):
             refused = a2a_pb2.Message(message_id=str(uuid4()), role=a2a_pb2.ROLE_AGENT, parts=[a2a_pb2.Part(text="no")])
             await event_queue.enqueue_event(refused)
             await asyncio.sleep(REJECT_HOLD_SECONDS)
+        if text.strip() == APPROVE_MESSAGE:
+            await event_queue.enqueue_event(_approval_request(context))
+            return
         reply = a2a_pb2.Message(
             message_id=str(uuid4()), role=a2a_pb2.ROLE_AGENT, parts=[a2a_pb2.Part(text=f"log.txt has {count} lines")]
         )

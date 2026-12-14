@@ -1,4 +1,4 @@
-"""The gate app: the log line for gate question 3 (a bearer's issuer, never the token), and the reject message."""
+"""The gate app: question 3's log line (a bearer's issuer, never the token), reject, and question 7's approval pause."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ os.environ.setdefault("DATABASE_URI", "postgresql://test:test@localhost:5432/tes
 
 import base64
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from uuid import uuid4
 
@@ -16,7 +17,9 @@ from a2a.server.agent_execution import RequestContext
 from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueueLegacy
 from a2a.types import a2a_pb2
+from google.protobuf import json_format
 
+from orchestrator_agent.adapters.a2a.kagent import HITL_EXTENSION_URI
 from orchestrator_agent.settings import agent_settings
 from orchestrator_agent.substrate import gate
 from orchestrator_agent.substrate.handler import SubstrateRequestHandler
@@ -141,3 +144,110 @@ async def test_reject_has_the_sdk_fail_the_task_under_the_run_and_the_runtime_st
     assert task.status.state == a2a_pb2.TASK_STATE_FAILED
     assert "SettleTask" not in [call[0] for call in fake.calls]
     assert freed is not None
+
+
+# --- gate question 7: kagent shows a workflow start for approval and answers it on the same task -------------------
+
+DECIDED_WITH_REASON = "please do not start this, SECRET-REASON"
+
+
+def message_request(
+    text: str, task_id: str = "", metadata: Mapping[str, object] | None = None
+) -> a2a_pb2.SendMessageRequest:
+    message = a2a_pb2.Message(
+        message_id=str(uuid4()), role=a2a_pb2.ROLE_USER, parts=[a2a_pb2.Part(text=text)], task_id=task_id
+    )
+    if metadata is not None:
+        json_format.ParseDict(dict(metadata), message.metadata)
+    return a2a_pb2.SendMessageRequest(message=message)
+
+
+def a_call(*, hitl: bool) -> ServerCallContext:
+    """A call as the gateway makes it: the person's bearer, and kagent's HITL extension when it activates it."""
+    headers = {"authorization": f"Bearer {unsigned_jwt(PERSON)}", "x-user-id": "alice"}
+    return ServerCallContext(state={"headers": headers}, requested_extensions={HITL_EXTENSION_URI} if hitl else set())
+
+
+@pytest.mark.parametrize(
+    ("approved", "reason", "decision_shape"),
+    [
+        pytest.param(True, "", "[{'approved': 'bool', 'id': 'str'}]", id="approved"),
+        pytest.param(
+            False,
+            DECIDED_WITH_REASON,
+            "[{'approved': 'bool', 'id': 'str', 'rejection_reason': 'str'}]",
+            id="rejected-with-a-reason",
+        ),
+    ],
+)
+async def test_approve_pauses_for_a_tool_approval_and_the_reply_is_logged_by_its_shape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, approved: bool, reason: str, decision_shape: str
+) -> None:
+    monkeypatch.setattr(agent_settings, "SUBSTRATE_DATA_DIR", tmp_path)
+    monkeypatch.delenv(gate.PROBE_HOSTS_ENV, raising=False)
+    identity = tmp_path / "name"
+    identity.write_text(f"session-{uuid4()}\n")
+    card = a2a_pb2.AgentCard(name="gate", description="The gate.", version="1.0.0")
+    decision = {"id": gate.GATE_START.tool_call_id, "approved": approved} | (
+        {"rejection_reason": reason} if reason else {}
+    )
+    response = {HITL_EXTENSION_URI: {"type": "tool_approval_response", "approvals": [decision]}}
+    async with fake_controller() as (client, fake):
+        store = KAgentTaskStore(client, identity)
+        handler = SubstrateRequestHandler(agent_executor=gate.EchoExecutor(), task_store=store, agent_card=card)
+        try:
+            paused = await within(handler.on_message_send(message_request(gate.APPROVE_MESSAGE), a_call(hitl=True)))
+            assert isinstance(paused, a2a_pb2.Task)
+            at_the_pause = fake.tasks[paused.id][0]
+            answered = await within(
+                handler.on_message_send(message_request("", paused.id, response), a_call(hitl=True))
+            )
+        finally:
+            await within(handler.aclose())
+
+    # The pause, as the agent's A2A adapter sends a start that waits for approval, and settled.
+    assert at_the_pause.status.state == a2a_pb2.TASK_STATE_INPUT_REQUIRED
+    pause = at_the_pause.status.message
+    assert list(pause.extensions) == [HITL_EXTENSION_URI]
+    shown = json_format.MessageToDict(pause.metadata)[HITL_EXTENSION_URI]
+    assert shown["type"] == "tool_approval_request"
+    assert [(tool["id"], tool["name"]) for tool in shown["tools"]] == [("gate-start", "start_workflow")]
+    assert pause.parts[0].text == "Start workflow gate_check with these values?"
+    # The reply lands on the same task, which completes.
+    assert isinstance(answered, a2a_pb2.Task) and answered.id == paused.id
+    assert answered.status.state == a2a_pb2.TASK_STATE_COMPLETED
+    assert [call[:2] for call in fake.calls if call[0] == "SettleTask"] == [("SettleTask", paused.id)] * 2
+    # Both messages are logged with the extension and the task; the reply's decision only by its shape.
+    log = (tmp_path / "gate" / "log.txt").read_text()
+    hitl_lines = [line for line in log.splitlines() if line.startswith("hitl: ")]
+    assert hitl_lines == [
+        f"hitl: extension=True task={paused.id!r} metadata={{}}",
+        f"hitl: extension=True task={paused.id!r} metadata={{'{HITL_EXTENSION_URI}': "
+        f"{{'approvals': {decision_shape}, 'type': 'str'}}}}",
+    ]
+    assert "iss='https://idp.example/realms/surf'" in log
+    assert "SECRET-REASON" not in log and "tool_approval_response" not in log
+    assert unsigned_jwt(PERSON) not in log
+
+
+@pytest.mark.parametrize(
+    ("hitl", "metadata", "line"),
+    [
+        pytest.param(False, None, None, id="neither-no-line"),
+        pytest.param(True, None, "hitl: extension=True task='task-1' metadata={}", id="extension-only"),
+        pytest.param(
+            False,
+            {"auth_token": "SECRET-TOKEN", "n": 3},
+            "hitl: extension=False task='task-1' metadata={'auth_token': 'str', 'n': 'float'}",
+            id="metadata-only-by-shape",
+        ),
+    ],
+)
+def test_the_hitl_line_says_whether_the_extension_was_requested_and_only_the_metadatas_shape(
+    hitl: bool, metadata: dict[str, object] | None, line: str | None
+) -> None:
+    context = RequestContext(
+        call_context=a_call(hitl=hitl), request=message_request("hi", metadata=metadata), task_id="task-1"
+    )
+
+    assert gate._hitl_line(context) == line
