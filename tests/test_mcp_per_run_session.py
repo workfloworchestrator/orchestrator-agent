@@ -489,19 +489,33 @@ async def test_the_form_tools_send_nothing_to_core_without_a_persons_token(
 
 
 @pytest.mark.parametrize("blank", [pytest.param(None, id="no-token"), pytest.param("  ", id="blank-token")])
-async def test_a_start_without_a_persons_token_sends_nothing_to_core(toolset, core_requests, service_token_read, blank):
+async def test_a_start_without_a_persons_token_fails_the_run_and_sends_nothing_to_core(
+    toolset, core_requests, service_token_read, blank
+):
     """Only reachable without a session of the run's own (in a real run, the run's session is refused first)."""
     forbid_service_token_for_runs()
     calls = _FormToolsCallCore(toolset, (START_WORKFLOW_TOOL,))
     agent = _form_agent(toolset, calls, with_the_core_toolset=False)
 
-    with bind_outbound_token(blank):
+    with bind_outbound_token(blank), pytest.raises(Exception) as raised:  # noqa: PT011
         await within(agent.run("start the workflow", deps=StateDeps(SearchState())))
 
-    # Known gap, in the form-fill skill's start (``FormFillSkill.start``): it catches every failure of
-    # ``create_workflow`` and closes the form, so the refusal reaches the model as a failed start instead of failing
-    # the run. Not asserted here, on purpose: only that nothing reached core and the form is no longer open.
-    _, form_after_the_start = calls.results[START_WORKFLOW_TOOL]
-    assert form_after_the_start is None
+    # The start lets the refusal through (``FormFillSkill.start``): the run fails, not a start the model is told failed.
+    assert is_no_person_token(raised.value), repr(raised.value)
+    assert START_WORKFLOW_TOOL not in calls.results
     assert core_requests == [] and _CORE_FORM_CALLS == []
     service_token_read.assert_not_awaited()
+
+
+async def test_a_start_without_a_persons_token_in_standalone_mode_still_runs_as_the_service(toolset, core_requests):
+    """Standalone mode never forbids the service token: the start reaches core as it always did."""
+    calls = _FormToolsCallCore(toolset, (START_WORKFLOW_TOOL,))
+    agent = _form_agent(toolset, calls, with_the_core_toolset=False)
+
+    with bind_outbound_token(None):
+        await within(agent.run("start the workflow", deps=StateDeps(SearchState())))
+
+    started, form_after_the_start = calls.results[START_WORKFLOW_TOOL]
+    assert (started["status"], form_after_the_start) == ("started", None)
+    # The fixture turns the service token off (no client secret): the start goes out without an Authorization.
+    assert _CORE_FORM_CALLS == [(CREATE_WORKFLOW_TOOL, "<none>")]

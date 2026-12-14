@@ -41,6 +41,7 @@ from pydantic_forms.core import FormFieldError
 from orchestrator_agent.form_fill import session as fs
 from orchestrator_agent.form_fill.model import fields_of, options_of
 from orchestrator_agent.form_fill.pages import CallTool, approval, describe, fillable, obvious, page_of, searched
+from orchestrator_agent.mcp_client import is_no_person_token
 from orchestrator_agent.state import SUBSCRIPTION_ID, FormFillSession, FormPhase, SearchState
 from orchestrator_agent.tool_names import (
     CREATE_WORKFLOW_TOOL,
@@ -223,7 +224,9 @@ class FormFillSkill:
         client shows). A caller that cannot show an approval gets the form closed as prepared. When core
         refuses the start on a page, that page is current again with core's verdict, for the model to fix
         with the person. After any other failure whether core started the process is unknown, and after
-        an answer the form is done whatever the answer looks like: in both cases it closes.
+        an answer the form is done whatever the answer looks like: in both cases it closes. A call refused because no
+        person's token reached the agent (``is_no_person_token``; only once ``forbid_service_token_for_runs`` was
+        called) sent nothing to core: it is raised, so the run fails and the form stays as it was.
         """
         session = state.form_fill
         if session is None or session.status != FormPhase.CONFIRMING:
@@ -239,6 +242,8 @@ class FormFillSkill:
         try:
             result = await call_tool(CREATE_WORKFLOW_TOOL, args)
         except Exception as exc:
+            if is_no_person_token(exc):  # nothing reached core: the run fails, as every call without the person does
+                raise
             if isinstance(exc, ModelRetry):  # core refused: if that is its verdict on a page, that page is open again
                 verdict = await page_of(call_tool, session.workflow_key, session.page_inputs)
                 if verdict.status == "rejected":
