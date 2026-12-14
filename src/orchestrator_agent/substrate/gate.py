@@ -19,7 +19,8 @@ whether ``authorization`` holds a bearer token, the ``x-user-id``, and the beare
 ``azp`` claims, and whether a TCP connection to each ``host:port`` in ``GATE_PROBE_HOSTS`` (comma-separated) succeeds.
 The task completes with the log's line count, so a restored checkpoint or a fork shows how much of the log it kept. A
 message ``sleep <seconds>`` holds its turn open that long after recording it, so a pod deletion mid-turn and a
-concurrent send can be tried.
+concurrent send can be tried. A message ``reject`` answers with an event the A2A SDK refuses while the run goes on, so
+the SDK fails the task under the run and the runtime stops the run: a turn kagent never sees a settled end for.
 
 The claims tell the person's token from a platform credential: a bearer the gateway or router stamps carries kagent's
 issuer, not the person's OIDC provider. Only those three claims are written, each cut to 200 characters; never the
@@ -51,6 +52,9 @@ logger = structlog.get_logger(__name__)
 PROBE_HOSTS_ENV = "GATE_PROBE_HOSTS"
 PROBE_TIMEOUT_SECONDS = 3.0
 SLEEP_MESSAGE = re.compile(r"sleep (\d+(?:\.\d+)?)")
+REJECT_MESSAGE = "reject"
+# How long a rejected turn would go on; the runtime stops it as soon as the SDK has refused its event.
+REJECT_HOLD_SECONDS = 60.0
 BEARER_PREFIX = "Bearer "
 # The only claims of a bearer the gate writes, each cut to CLAIM_LENGTH characters.
 LOGGED_CLAIMS = ("iss", "aud", "azp")
@@ -134,6 +138,11 @@ class EchoExecutor(AgentExecutor):
         logger.info("gate message recorded", lines=count)
         if sleep := SLEEP_MESSAGE.fullmatch(text.strip()):
             await asyncio.sleep(float(sleep.group(1)))
+        if text.strip() == REJECT_MESSAGE:
+            # A Message after the task exists: the SDK refuses it, fails the task and drops the turn's later events.
+            refused = a2a_pb2.Message(message_id=str(uuid4()), role=a2a_pb2.ROLE_AGENT, parts=[a2a_pb2.Part(text="no")])
+            await event_queue.enqueue_event(refused)
+            await asyncio.sleep(REJECT_HOLD_SECONDS)
         reply = a2a_pb2.Message(
             message_id=str(uuid4()), role=a2a_pb2.ROLE_AGENT, parts=[a2a_pb2.Part(text=f"log.txt has {count} lines")]
         )

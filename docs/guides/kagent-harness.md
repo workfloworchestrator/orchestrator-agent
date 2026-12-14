@@ -145,13 +145,27 @@ does not. The one call made without a person is the check of Core's tool list at
   settled it, after its memory was written; a send in that time, including one arriving at the same instant as the
   turn's own, is refused with `session already has active work`. Nothing is stored for the refused send, so the
   gateway may retry it. This replaces the standalone rules that a newer request supersedes an older one and that
-  parallel requests of one conversation merge their memory. However a turn ends, the Session is free again within a
-  bounded time, without a restart: a turn whose final state the A2A SDK drops (its event processing failed under
-  the turn) is let go as soon as the SDK closes its event stream, or after 30 s without a call to kagent at the
-  latest, and its memory is not written.
-- **A turn the A2A SDK fails under the agent** (for instance on an event the SDK refuses) ends as the SDK's
-  `failed` task, and its memory is not written. When the SDK fails it while the agent is still running, kagent keeps
-  that `failed` task saved but not settled.
+  parallel requests of one conversation merge their memory. However a turn ends, the runtime lets go of the turn
+  within a bounded time, without a restart: a turn whose final state the A2A SDK drops (its event processing failed
+  under the turn) is let go, and its run stopped, as soon as the SDK closes its event stream, or after 30 s in which
+  the turn made no call to kagent at the latest; its memory is not written.
+- **Kagent still holds a turn the runtime let go of without a settled final state.** When the runtime frees its own
+  hold on a turn whose final state kagent never saw settled (the final state was never saved, or the A2A SDK saved
+  its own `failed` while the agent was still running), kagent still treats that task as in progress. It refuses new
+  dispatches to the Session as busy until an idle report publishes the task, after `KAGENT_IDLE_TIMEOUT` (the
+  controller's default is 5 minutes), or until the Session restarts; then the Session is suspended, and the next send
+  wakes it. A turn the SDK fails *after* the agent stopped is settled as `failed` and does not hold the Session.
+  Kagent also refuses the idle report while such a task looks busy, and the runtime retries that report for as long
+  as kagent says busy, so a drain can last until the worker kills the runtime: the worker's grace is 30 minutes,
+  kagent's default drain timeout 20 minutes (25 at most), so the drain timeout plus the runtime's 30 s abort grace
+  fits. These facts come from reading kagent at commit `573be1043ee0db91bebc4924dc61111bdacea507` (dispatch refuses
+  while a task is submitted or working, or a saved final state is unpublished; the idle report treats a working task
+  without a saved final state as busy) and are **not yet confirmed on a cluster**: step 9 of the
+  [acceptance run](kagent-harness-cluster-run.md#b-the-acceptance-run) observes them.
+- **Open decision:** whether the runtime should itself save and settle a `failed` task once the agent has stopped, for
+  a turn kagent never saw a settled final state for, so that kagent frees the Session at once. It is left until step
+  9 of the acceptance run has shown what kagent does, since whether kagent accepts `SettleTask` for such a state is
+  unverified and a wrong guess would publish a wrong task state.
 - **A failed `SettleTask` after the memory was written** fails the call with the RPC's error while kagent keeps the
   turn's final state saved but not settled; the memory on `/data` already holds that turn. The Session is free for the
   next send.
@@ -159,7 +173,8 @@ does not. The one call made without a person is the check of Core's tool list at
 - **Shutdown drains.** After SIGTERM the agent refuses new sends (`KAGENT_RUNTIME_DRAINING`), lets the running turn
   finish, and after `KAGENT_DRAIN_TIMEOUT` (kagent's default is 1200 s) aborts it with a failed task that says
   *The agent's worker shut down before this turn finished. Send the message again.* It then asks kagent to suspend the
-  Session, once that failure is settled or 30 s after the abort at the latest. A second SIGTERM stops it at once.
+  Session, once that failure is settled or 30 s after the abort at the latest; kagent refuses that report while the
+  Session still looks busy to it (see above), and the runtime retries it. A second SIGTERM stops it at once.
   That a second SIGTERM ends the process under uvicorn is checked at the cluster gate.
 - **The agent's own task deadline** (`A2A_TASK_DEADLINE_SECONDS`, 540 s) still applies, and ends a turn before the
   default drain timeout.

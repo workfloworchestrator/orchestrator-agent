@@ -137,8 +137,18 @@ Each step names what you should observe. Write down what you saw, including when
    process is killed before the drain ends, kagent reports the Actor crashed and the turn is lost; note that as a
    finding. (The agent's own task deadline of 540 s ends a turn before the default drain timeout, so the *send again*
    message needs a shorter `KAGENT_DRAIN_TIMEOUT`, or the gate's `sleep` message, to be seen.)
+9. **A turn kagent never sees a settled end for.** The real agent cannot be made to do this on purpose, so use the gate
+   Harness of part A, on a Session of its own. Send `reject`: the gate answers with an event the A2A SDK refuses, so
+   the SDK fails the task while the gate's run is still going, and the runtime stops that run and lets go of the turn.
+   *Observe:* the send fails; kagent shows the task `failed` but not settled. Send another message at once: *Observe:*
+   it is **refused as busy** (by kagent, not with the runtime's `session already has active work`). Wait for
+   `KAGENT_IDLE_TIMEOUT` (5 minutes by default): *Observe:* the runtime's idle report is accepted, the task is
+   published as `failed` and the Session is suspended; the next message wakes it and completes. Write down what kagent
+   did at each point, how long the refusal lasted and the exact error, even when it matches; the guide's open decision
+   (should the runtime settle a `failed` task itself) is taken on this observation. If kagent instead accepted the send
+   at once, or kept refusing after the idle report, note that as a finding.
 
-The acceptance run has **passed** when steps 2 and 5 to 8 give the observations above. Record the outcome, with the
+The acceptance run has **passed** when steps 2 and 5 to 8 give the observations above, and step 9 is recorded. Record the outcome, with the
 date, the kagent version and the image digest, in
 `docs/superpowers/specs/2026-12-10-kagent-harness-gate-results.md`.
 

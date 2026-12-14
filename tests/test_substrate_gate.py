@@ -1,4 +1,4 @@
-"""The gate app's log line for gate question 3: which issuer a bearer names, and never the token itself."""
+"""The gate app: the log line for gate question 3 (a bearer's issuer, never the token), and the reject message."""
 
 from __future__ import annotations
 
@@ -19,6 +19,9 @@ from a2a.types import a2a_pb2
 
 from orchestrator_agent.settings import agent_settings
 from orchestrator_agent.substrate import gate
+from orchestrator_agent.substrate.handler import SubstrateRequestHandler
+from orchestrator_agent.substrate.task_store import KAgentTaskStore
+from tests.substrate_fakes import ended, fake_controller, send_request, within
 
 SIGNATURE = "c2lnbmF0dXJlLW5vdC1jaGVja2Vk"
 
@@ -111,3 +114,30 @@ async def test_the_log_file_never_holds_the_token_or_its_signature(
     assert token not in log
     assert SIGNATURE not in log
     assert segment(PERSON) not in log
+
+
+async def test_reject_has_the_sdk_fail_the_task_under_the_run_and_the_runtime_stops_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(agent_settings, "SUBSTRATE_DATA_DIR", tmp_path)
+    monkeypatch.delenv(gate.PROBE_HOSTS_ENV, raising=False)
+    identity = tmp_path / "name"
+    identity.write_text(f"session-{uuid4()}\n")
+    card = a2a_pb2.AgentCard(name="gate", description="The gate.", version="1.0.0")
+    async with fake_controller() as (client, fake):
+        store = KAgentTaskStore(client, identity)
+        handler = SubstrateRequestHandler(agent_executor=gate.EchoExecutor(), task_store=store, agent_card=card)
+        try:
+            sent = await ended(handler.on_message_send(send_request(gate.REJECT_MESSAGE), ServerCallContext()))
+            # The runtime stopped the gate's run, which would have held its turn for a minute, and let the turn go.
+            await within(store.idle.wait_inactive())
+            freed = store.reserve()
+        finally:
+            await within(handler.aclose())
+
+    assert sent.exception() is not None
+    [(task, _)] = fake.tasks.values()
+    # Kagent is left a failed task that was never settled: what the acceptance run's step 9 observes.
+    assert task.status.state == a2a_pb2.TASK_STATE_FAILED
+    assert "SettleTask" not in [call[0] for call in fake.calls]
+    assert freed is not None
