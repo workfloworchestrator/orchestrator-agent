@@ -113,8 +113,8 @@ dials the Actor. Conversations kept here are not visible to the chats API, which
 
 Each conversation is one file, `<SUBSTRATE_DATA_DIR>/orchestrator-agent/conversations/<sha-256 of the conversation key>.json`.
 The key is whatever the standalone A2A adapter would use (the caller's lineage headers, else the A2A context id).
-Each workflow the agent started is recorded in `<SUBSTRATE_DATA_DIR>/orchestrator-agent/started/` (the effect ledger,
-see [Known limitations](#known-limitations)). Kagent's bootstrap bundle is cached under
+Each workflow start is recorded ahead in `<SUBSTRATE_DATA_DIR>/orchestrator-agent/started/` (the start ledger, see
+[Known limitations](#known-limitations)). Kagent's bootstrap bundle is cached under
 `<SUBSTRATE_DATA_DIR>/kagent/bootstrap/`.
 
 - A turn's memory is written before its final event is published and before kagent is told the task has settled, so a
@@ -199,27 +199,48 @@ have a form prepared, not started.
   **not yet confirmed on a cluster**. Step 9 of the [acceptance run](kagent-harness-cluster-run.md#b-the-acceptance-run)
   observes only the first case (the SDK's own `failed`); the second cannot be provoked on purpose with the gate, so
   it stays unverified until it is seen, and it is the worse of the two.
-- **An approved start is recorded apart from the memory, so it is not made twice.** The memory may be behind kagent:
-  that is safe for reads, and the one write to Core is protected by an *effect ledger*. The case it covers: the person
-  approves; the turn calls `create_workflow` and Core starts the process; the turn's boundary `UpdateTask` (or its
-  commit) then fails, so the task store discards the turn's memory, in which the form was closed and the start
-  answered. The memory is back at *waiting for approval*, and the next send shows the same start again. Approving it
-  again starts nothing: the moment Core answered the first time, the start was written to
-  `/data/orchestrator-agent/started/<sha256 of the conversation>/<sha256 of the tool call id>.json` (the process id and
-  the result the model was told; no token, no other value), synced, before the start returned, and no rollback touches
-  that file. The approval shown again is for the same tool call, so the start finds the record and gives the model the
-  same result. Its limits:
-  - *A record that cannot be written* after Core started the process is logged as an error (with the hashes only), and
-    the start's result still goes back to the model, because the process exists. For that one start the protection is
-    lost: a failed boundary after it can still lead to a second process.
-  - *A crash between Core's answer and the record* (a few milliseconds) leaves no record, with the same consequence.
-  - *A record that cannot be read* fails the turn (the task is `failed`, nothing is started): whether the start was
-    made is then unknown, and it is not made blindly. The approval is shown again on the next send.
+- **An approved start is recorded ahead, apart from the memory: approving it again never starts it blindly.** The
+  memory may be behind kagent: that is safe for reads, and the one write to Core is protected by a write-ahead record
+  on `/data`. The case it covers: the person approves; the turn calls `create_workflow` and Core starts the process;
+  the turn then fails after all (its boundary `UpdateTask` or its commit fails), so the task store discards the turn's
+  memory, in which the form was closed and the start answered. The memory is back at *waiting for approval*, and the
+  next send shows the same start again, for the same tool call.
+
+  The record is `<SUBSTRATE_DATA_DIR>/orchestrator-agent/started/<sha256 of the conversation>/<sha256 of the tool call
+  id>.json` (mode `0600`, folders `0700`; written to a temporary file, synced and renamed). It holds the workflow, the
+  status, and once started the process id and the result the model was told; no token and no other value. It is
+  written in two steps:
+
+  1. Before `create_workflow` is called, an *attempting* record. When it cannot be written, nothing is started: the
+     model is told the start was not made, and the form stays complete.
+  2. Once Core answered: with a process, the record becomes *started*; with a refusal (Core started nothing), it is
+     removed, so the same call may start later. When no answer arrives (a lost connection, a timeout, a cancelled
+     turn, a crash) it stays *attempting*.
+
+  Approving the same start again then reads the record first and never calls Core when there is one: *started* gives
+  the model the result of the first start, and *attempting* tells it that the outcome of the earlier attempt is unknown
+  and that the person must check the workflow's processes in Core before asking again; the form closes in both cases.
+  A **rejection** of a start that has a record tells the truth too: the model is told the start had already been made
+  (with its process id), or that its outcome is unknown, instead of "nothing was started". What remains:
+  - *An update that fails after Core started the process* leaves the *attempting* record: the result still goes to the
+    model, the failure is logged as an error (with the hashes only), and approving the start again is refused as
+    "outcome unknown", not started a second time.
+  - *A record that cannot be read* (damaged, or not a file) fails every later approval of that start, which is never
+    made blindly, until an operator looks at the file in `<SUBSTRATE_DATA_DIR>/orchestrator-agent/started/` (the log
+    names its hashed path). Removing it means the next approval starts the workflow; first check Core's processes.
+  - *A record of another workflow under the same tool call* fails the turn: call ids are taken to be unique within a
+    conversation, so this means something is wrong, and nothing is started.
+  - *A fork copies the volume*, so the fork has the pending start together with its ledger: approving the same pending
+    start in the original Session and in the fork starts the workflow twice, once in each.
   - *A restore rewinds the ledger with the memory*, because both are on `/data`; Core is not rewound. Restoring a
     checkpoint taken before a start and approving it again starts another process. That is inherent to restores.
   - The ledger grows by one small file per started workflow and is never cleaned up.
-  - Standalone mode has no ledger: there, a database commit that fails after the start can still lead to a second
-    start when the same approval is given again.
+- **Standalone mode has no ledger**, and its exposure is wider than a failed save: any failure of the approving turn
+  after the start rolls its memory back and shows the approval again. That is a model or provider error after the
+  start, the task deadline reached with no results to show, a cancelled turn, or a failed database commit. Approving
+  it again starts a second process, and rejecting it tells the model "nothing was started". An operator of a standalone
+  agent who sees a start shown again after a failed turn should check the workflow's processes in Core before
+  approving it, and reject it when the process exists.
 - **Open decision:** whether the runtime should itself save and settle a `failed` task once the agent has stopped, for
   a turn kagent never saw a settled final state for, so that kagent frees the Session at once. It matters most for the
   second case above, where nothing else frees the Session short of a restart. It is left until step 9 of the

@@ -78,17 +78,32 @@ approval: `input-required`, with a `tool_approval_request` for a `start_workflow
    completes. Nothing is started anywhere: the gate has no Core.
 10. Check whether Core accepts a tool listing without a token, as the agent's startup check sends it
     (`OAUTH2_OUTBOUND_ACTIVE=false`, accepted by the owner). From a shell on the gate's Actor (or a pod with the same
-    egress), open an MCP session at Core's MCP URL with no `Authorization` header:
+    egress), open an MCP session at Core's MCP URL with no `Authorization` header. Use exactly the `WFO_CORE_MCP_URL`
+    the agent will have: a trailing slash more or less can be answered with a `307` redirect.
 
     ```shell
-    curl -s -o /dev/null -w '%{http_code}\n' -X POST http://<core-host:port>/mcp \
+    MCP=<WFO_CORE_MCP_URL>
+    curl -s -D headers.txt -o /dev/null -w '%{http_code}\n' -X POST "$MCP" \
       -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
       -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"gate","version":"0"}}}'
     ```
 
-    `200` means Core opens the session for no one; then list the tools the same way (`"method":"tools/list"`, with
-    the `mcp-session-id` header the first answer returned) to be sure. `401` or `403` means the agent's startup would
-    fail. Without a shell, part B's step 1 answers it: the agent either starts or fails at startup.
+    That status code answers the question: `200` means Core accepts a request without a token, and `401` or `403`
+    means the agent's startup would fail. To see the tool list as well, take the `mcp-session-id` header from
+    `headers.txt`, tell Core the session is initialized, and only then list the tools (Core refuses a request that
+    comes before that: *Received request before initialization was complete*):
+
+    ```shell
+    SESSION=<the mcp-session-id from headers.txt>
+    curl -s -o /dev/null -w '%{http_code}\n' -X POST "$MCP" -H "mcp-session-id: $SESSION" \
+      -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+      -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+    curl -s -X POST "$MCP" -H "mcp-session-id: $SESSION" \
+      -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+      -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+    ```
+
+    Without a shell, part B's step 1 answers it: the agent either starts or fails at startup.
 
 ### Record the answers
 
@@ -192,10 +207,12 @@ Each step names what you should observe. Write down what you saw, including when
     *Observe:* the task FAILS with `No person's token reached the agent; Core is not called as the service.`, nothing
     reaches Core, and the next send (with the token) shows the same approval again. If kagent does not activate the
     extension on the send or the reply (gate question 7), write down what the agent answered instead (*prepared*, not
-    started). The effect ledger keeps an approval given again after a failed boundary from starting a second
-    process; that is covered by tests only, because a failed boundary save after an approved start cannot be provoked
-    on purpose on a cluster. If a turn that started a process ever fails to settle, check that Core shows one process
-    and that `/data/orchestrator-agent/started/` holds its record, and note it as a finding.
+    started). The start ledger (a record written on `/data` before each start) keeps an approval given again after a
+    failed turn from starting a second process: it answers with the first start's result, or says the outcome is
+    unknown. That is covered by tests only, because a turn that fails after an approved start cannot be provoked on
+    purpose on a cluster. If a turn that started a process ever fails to settle, check that Core shows one process and
+    that `/data/orchestrator-agent/started/` holds its record, and note it as a finding. Do not approve the same start in
+    a fork and in its parent: the fork copies the pending start with its ledger, so both would start it.
 
 The acceptance run has **passed** when steps 2, 5 to 8 and 10 give the observations above, and step 9 is recorded. Record the outcome, with the
 date, the kagent version and the image digest, in
