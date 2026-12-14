@@ -26,7 +26,7 @@ its execution lock and the ``*_KEY`` request-state entries below:
   both admitted, and no turn starts while the one before it is still committing its memory. However a turn ends, its
   reservation is let go within a bounded time: a turn whose boundary the SDK never hands to the store (its consumer
   died, or it dropped the event) frees the session once the queue is closed or after ``handoff_grace`` seconds without
-  a controller call, and a drain that aborted lets it go after ``abort_grace`` seconds at the latest;
+  any store call made for that turn, and a drain that aborted lets it go after ``abort_grace`` seconds at the latest;
 - every save is an optimistic ``CreateTask``/``UpdateTask(expected_version)``, with the versions kept per request on
   ``ServerCallContext.state`` (rule 3);
 - a boundary state (completed, canceled, failed, rejected, input-required, auth-required) saved after the native run
@@ -54,7 +54,8 @@ from __future__ import annotations
 
 import asyncio
 import random
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Literal, TypeVar, cast
 from uuid import UUID
@@ -135,8 +136,9 @@ _RETRYABLE_CODES = frozenset({grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADL
 _ATTEMPTS = 4
 _BACKOFF_SECONDS = 0.1
 # How long a turn whose run published its boundary waits for the SDK to hand that boundary to the store, counted while
-# the store makes no controller call (each of those is bounded by its retries and timeouts): the SDK's consumer only
-# moves events between queues in between, so a boundary not taken by then was dropped. The turn then ends unsettled.
+# the store makes no call (a read or a save) for that turn; each such call is bounded by its retries and timeouts. The
+# SDK's consumer only moves the turn's events between queues in between, so a boundary not taken by then was dropped,
+# and the turn ends unsettled. Calls made for other requests (a client polling a task) do not count.
 HANDOFF_GRACE_SECONDS = 30.0
 # How long a drain that aborted the turns still going waits for them to be settled (their FAILED save and SettleTask)
 # before it lets the session's turn go and reports idle all the same; the control plane refuses a busy report.
@@ -179,6 +181,29 @@ def _first_save_pending(context: ServerCallContext) -> bool:
     return persisted is not None and not persisted.is_set()
 
 
+class _Calls:
+    """The store calls (reads and saves) made for one turn: how many are in flight, and how many have ended."""
+
+    def __init__(self) -> None:
+        self.in_flight = 0
+        self.ended = 0
+
+    @contextmanager
+    def counting(self) -> Iterator[None]:
+        self.in_flight += 1
+        try:
+            yield
+        finally:
+            self.in_flight -= 1
+            self.ended += 1
+
+
+def _counted(context: ServerCallContext) -> AbstractContextManager[None]:
+    """Count a store call of the request toward its turn's handoff grace, when the request has a turn."""
+    reservation: TurnReservation | None = context.state.get(RESERVATION_KEY)
+    return reservation.calls.counting() if reservation is not None else nullcontext()
+
+
 class TurnReservation:
     """The session's one turn, held from the admission of its send until its boundary is settled or abandoned.
 
@@ -193,11 +218,11 @@ class TurnReservation:
     - the store, when the boundary of a cancel of the turn's task is settled, or its save fails (found by task id);
     - the store, once it settled a boundary the SDK saved in place of the run's (its consumer failed the task after
       the run stopped), the run's work discarded;
-    - the executor, when the turn's run ended without publishing a boundary (it raised, was cancelled, or never
-      started, its first save never landing or the SDK's queue closing first), after dropping the turn's commit; and
-      when the run published its boundary but the SDK never handed it to the store: its queue closed first (its
-      consumer died), or :data:`HANDOFF_GRACE_SECONDS` passed without a controller call; unless a cancel of the task
-      is under way, whose boundary releases it;
+    - the executor, when the turn's run ended without publishing a boundary (it raised, was cancelled, was stopped
+      because the SDK's queue closed under it, or never started, its first save never landing or the queue closing
+      first), after dropping the turn's commit; and when the run published its boundary but the SDK never handed it to
+      the store: its queue closed first (its consumer died), or :data:`HANDOFF_GRACE_SECONDS` passed without a store
+      call for the turn; unless a cancel of the task is under way, whose boundary releases it;
     - the request handler, when the request ended before the executor took the turn (an error before any producer
       started, a refused follow-up, a client gone during setup), and when the handler is closed;
     - the handler of a cancel of the turn's task, when that cancel ended before the store took a boundary of the turn;
@@ -224,6 +249,8 @@ class TurnReservation:
         self.settling: Literal["run", "sdk"] | None = None
         # Set when the turn is released or the store takes its boundary: wakes a run waiting for that.
         self._changed = asyncio.Event()
+        # The store calls made for the turn: progress that holds off the handoff grace.
+        self.calls = _Calls()
         self._activity: IdleActivity | None = None
 
     @property
@@ -257,10 +284,6 @@ class KAgentTaskStore(TaskStore):
         self._sleep = sleep
         self._handoff_grace = handoff_grace
         self._abort_grace = abort_grace
-        # Controller calls in flight, and how many have ended: a turn waiting for its boundary to be handed over gives
-        # up only after a grace period that saw neither.
-        self._calls_in_flight = 0
-        self._calls_ended = 0
         # Set by the drain: ``draining`` refuses new sends, ``aborted`` fails native runs still going.
         self.draining = False
         self.aborted = False
@@ -385,11 +408,11 @@ class KAgentTaskStore(TaskStore):
 
         Returns early when the store no longer can: the turn was released (a save of it failed, the handler closed), the
         SDK's event queue is ``closed`` (its consumer is gone and dropped what was queued), or ``handoff_grace`` seconds
-        passed during which no controller call was in flight or ended. The caller ends a turn not taken.
+        passed during which no store call for the turn was in flight or ended. The caller ends a turn not taken.
         """
         ended: int | None = None
         while self._awaiting_handoff(reservation, closed, ended):
-            ended = self._calls_ended
+            ended = reservation.calls.ended
             changed = asyncio.ensure_future(reservation._changed.wait())
             either: set[asyncio.Future[Any]] = {changed, closed}
             try:
@@ -400,7 +423,8 @@ class KAgentTaskStore(TaskStore):
 
     def _awaiting_handoff(self, reservation: TurnReservation, closed: asyncio.Future[None], ended: int | None) -> bool:
         """Whether the store may still take the turn's boundary: nothing ended the wait, and the SDK made progress."""
-        progressed = ended is None or self._calls_in_flight > 0 or self._calls_ended != ended
+        calls = reservation.calls
+        progressed = ended is None or calls.in_flight > 0 or calls.ended != ended
         return reservation.settling is None and reservation.held and not closed.done() and progressed
 
     @staticmethod
@@ -445,6 +469,10 @@ class KAgentTaskStore(TaskStore):
         )
 
     async def save(self, task: a2a_pb2.Task, context: ServerCallContext) -> None:
+        with _counted(context):
+            await self._save(task, context)
+
+    async def _save(self, task: a2a_pb2.Task, context: ServerCallContext) -> None:
         if failure := context.state.get(FAILED_SAVE_KEY):
             # Once a save is uncertain, the SDK must not replace that mutation
             # with a synthetic FAILED update at the same expected version.
@@ -523,7 +551,8 @@ class KAgentTaskStore(TaskStore):
 
     async def get(self, task_id: str, context: ServerCallContext) -> a2a_pb2.Task | None:
         try:
-            return await self._get(task_id, context)
+            with _counted(context):
+                return await self._get(task_id, context)
         except (Exception, asyncio.CancelledError):
             # The SDK reads the task before a new turn's first save. Should that read fail, the save never runs,
             # and the native run, waiting for it while holding the execution lock, would block the session.
@@ -593,18 +622,7 @@ class KAgentTaskStore(TaskStore):
         except ValueError as error:
             raise InternalError("unexpected runtime actor name") from error
 
-    async def _call(self, method: Callable[..., Awaitable[_Response]], request: Message) -> _Response:
-        """Call a controller RPC, retrying only transient failures; counted while in flight."""
-        self._calls_in_flight += 1
-        try:
-            return await self._attempt(method, request)
-        finally:
-            self._calls_in_flight -= 1
-            self._calls_ended += 1
-
-    async def _attempt(
-        self, method: Callable[..., Awaitable[_Response]], request: Message, attempt: int = 0
-    ) -> _Response:
+    async def _call(self, method: Callable[..., Awaitable[_Response]], request: Message, attempt: int = 0) -> _Response:
         """Call a controller RPC, retrying only transient failures with a doubling back-off."""
         try:
             return await method(request, timeout=self.client.timeout, metadata=AUTHORIZATION_METADATA)
@@ -612,7 +630,7 @@ class KAgentTaskStore(TaskStore):
             if error.code() not in _RETRYABLE_CODES or attempt == _ATTEMPTS - 1:
                 raise
         await self._sleep(_BACKOFF_SECONDS * 2**attempt)
-        return await self._attempt(method, request, attempt + 1)
+        return await self._call(method, request, attempt + 1)
 
     @staticmethod
     def _versions(context: ServerCallContext) -> dict[str, int]:

@@ -450,8 +450,8 @@ async def its_boundary_is_a_task(turn: Turn) -> bool:
     return True
 
 
-async def the_sdk_never_hands_its_boundary_to_the_store(turn: Turn) -> bool:
-    """Whatever an SDK path may drop, the boundary that never reaches the store frees the session after the grace."""
+def the_sdk_drops_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An SDK whose consumer, alive, never hands a boundary to the store."""
     process = TaskManager.process
 
     async def dropping_boundaries(self: TaskManager, event: Any) -> Any:
@@ -461,10 +461,30 @@ async def the_sdk_never_hands_its_boundary_to_the_store(turn: Turn) -> bool:
             case _:
                 return await process(self, event)
 
-    turn.monkeypatch.setattr(TaskManager, "process", dropping_boundaries)
+    monkeypatch.setattr(TaskManager, "process", dropping_boundaries)
+
+
+async def the_sdk_never_hands_its_boundary_to_the_store(turn: Turn) -> bool:
+    """Whatever an SDK path may drop, the boundary that never reaches the store frees the session after the grace."""
+    the_sdk_drops_boundaries(turn.monkeypatch)
     turn.monkeypatch.setattr(turn.store, "_handoff_grace", 0.05)
     await run_a_turn(turn, completes)
     turn.monkeypatch.undo()
+    return False
+
+
+async def its_run_goes_on_after_the_sdk_queue_closed(turn: Turn) -> bool:
+    """(L1) Once the SDK's consumer died, the run's work goes nowhere: the run is stopped instead of left working."""
+
+    async def works_on(context: RequestContext, events: EventQueue) -> None:
+        await events.enqueue_event(status(context, WORKING))
+        await message_in_task_mode(context, events)
+        await asyncio.Event().wait()  # more tool work, calls to Core as the person, ...
+
+    executor = ScriptedExecutor(staging(turn.memory, works_on))
+    assert isinstance(await outcome_of(send_unary(turn.serve(executor), send_request("second"))), Exception)
+    await within(executor.stopped.wait())
+    assert executor.cancelled
     return False
 
 
@@ -488,6 +508,7 @@ async def the_sdk_never_hands_its_boundary_to_the_store(turn: Turn) -> bool:
             the_sdk_consumer_died_with_the_boundary_queued, id="L1-sdk-consumer-died-with-the-boundary-queued"
         ),
         pytest.param(the_sdk_failed_the_task_while_the_run_ended, id="L1-sdk-failed-the-task-as-the-run-ended"),
+        pytest.param(its_run_goes_on_after_the_sdk_queue_closed, id="L1-its-run-is-stopped-once-the-sdk-queue-closed"),
         pytest.param(the_sdk_consumer_died_before_the_first_save, id="sdk-consumer-died-before-the-first-save"),
         pytest.param(
             it_is_cancelled_while_its_boundary_waits_for_the_store, id="cancelled-after-its-boundary-was-published"
@@ -616,6 +637,36 @@ async def test_the_handoff_grace_never_ends_a_turn_while_the_store_is_saving(
     assert answered.status.state == COMPLETED
     assert memory.hooks == ["commit"] and memory.staged() == []
     await the_session_is_free(serve, store)
+
+
+async def test_store_calls_of_other_requests_do_not_hold_off_the_handoff_grace(
+    serve: Callable[[AgentExecutor], SubstrateRequestHandler],
+    store: KAgentTaskStore,
+    fake: FakeTaskStoreService,
+    memory: Memory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A client polling a task makes store calls too; only the turn's own calls show its boundary may still come."""
+    the_sdk_drops_boundaries(monkeypatch)
+    monkeypatch.setattr(store, "_handoff_grace", 0.1)
+    stop = asyncio.Event()
+
+    async def poll() -> None:
+        while not stop.is_set():
+            await store.get("a-polled-task", ServerCallContext())
+            await asyncio.sleep(0.01)
+
+    polling = asyncio.create_task(poll())
+    try:
+        await run_a_turn(Turn(serve, store, fake, memory, monkeypatch), completes)
+        await within(store.idle.wait_inactive())
+    finally:
+        stop.set()
+        await within(polling)
+
+    monkeypatch.undo()
+    await the_session_is_free(serve, store)
+    assert memory.hooks == ["discard"] and memory.staged() == []
 
 
 async def test_a_turn_let_go_while_its_boundary_waits_admits_the_next_send_at_once(

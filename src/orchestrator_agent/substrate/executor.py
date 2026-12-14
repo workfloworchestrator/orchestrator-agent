@@ -255,7 +255,7 @@ class SettledExecutor(AgentExecutor):
         await events.enqueue_event(self._initial_event(context))
         if not await _saved_first(persisted, closed):
             return False
-        return await self._run(self.executor.execute, context, events, cancelable=True)
+        return await self._run(self.executor.execute, context, events, cancelable=True, closed=closed)
 
     @staticmethod
     def _initial_event(context: RequestContext) -> _Boundary:
@@ -279,11 +279,17 @@ class SettledExecutor(AgentExecutor):
                 )
 
     async def _run(
-        self, operation: _Operation, context: RequestContext, events: EventQueue, *, cancelable: bool
+        self,
+        operation: _Operation,
+        context: RequestContext,
+        events: EventQueue,
+        *,
+        cancelable: bool,
+        closed: asyncio.Task[None] | None = None,
     ) -> bool:
         """Run a native operation, then publish its boundary, or the drain's failure for a run the drain aborted.
 
-        Returns whether a boundary was published.
+        A cancelable run also stops once the SDK's queue is ``closed``. Returns whether a boundary was published.
         """
         state = context.call_context.state
         state[NATIVE_SETTLED_KEY] = False
@@ -292,7 +298,7 @@ class SettledExecutor(AgentExecutor):
         queue = _BoundaryQueue(events, self.store, cancelable=cancelable)
         try:
             run = operation(context, queue)
-            await (self._run_cancelable(run) if cancelable else run)
+            await (self._run_cancelable(run, closed) if cancelable else run)
         finally:
             state[NATIVE_SETTLED_KEY] = True
         # A run the drain interrupted may end with its own status for the cancellation: the drain's failure, which
@@ -309,24 +315,38 @@ class SettledExecutor(AgentExecutor):
         await events.enqueue_event(boundary)
         return True
 
-    async def _run_cancelable(self, agent_run: Coroutine[Any, Any, None]) -> None:
-        """Run the turn's agent run as its own task, so the drain can cancel just that run."""
+    async def _run_cancelable(self, agent_run: Coroutine[Any, Any, None], closed: asyncio.Task[None] | None) -> None:
+        """Run the turn's agent run as its own task, so the drain or the SDK's closed queue can cancel just that run."""
         if self.store.aborted:
             agent_run.close()
             return
-        await self._await_turn(agent_run)
+        await self._await_turn(agent_run, closed)
 
-    async def _await_turn(self, agent_run: Coroutine[Any, Any, None]) -> None:
-        """Await the turn's task, ending quietly when the drain cancelled it."""
+    async def _await_turn(self, agent_run: Coroutine[Any, Any, None], closed: asyncio.Task[None] | None) -> None:
+        """Await the turn's task, ending quietly when the drain cancelled it, or the SDK's queue closed under it.
+
+        Once the queue is closed the SDK drops every event of the turn, so its run must not go on working (calling Core
+        as the person, say): it is stopped, as after a failed save, and the turn ends without a boundary. The run has
+        stopped before it publishes a boundary, so this never touches a turn whose boundary the store took.
+        """
         turn = asyncio.create_task(agent_run)
         self.store._running_turns.add(turn)
+
+        def stop(_: object) -> None:
+            turn.cancel()
+
+        if closed is not None:
+            closed.add_done_callback(stop)
         try:
             # Cancelling this task (the SDK's producer) still cancels the awaited turn.
             await turn
         except asyncio.CancelledError:
             current = asyncio.current_task()
-            # Swallow only the drain's cancellation of the turn, never a cancellation of this task.
-            if not (self.store.aborted and turn.cancelled()) or (current is not None and current.cancelling()):
+            stopped = self.store.aborted or (closed is not None and closed.done())
+            # Swallow only the drain's or the closed queue's cancellation of the turn, never one of this task.
+            if not (stopped and turn.cancelled()) or (current is not None and current.cancelling()):
                 raise
         finally:
+            if closed is not None:
+                closed.remove_done_callback(stop)
             self.store._running_turns.discard(turn)
