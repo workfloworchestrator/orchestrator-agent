@@ -27,13 +27,16 @@ def test_workflow_plugin_only_lists_and_hands_off():
     # The plugin advertises workflows on the A2A card and gives the model the read-only listing and the
     # handoff tool; the page tools come with an open form (the form-fill capability), the write tools never.
     from orchestrator_agent.capabilities.behavior import owned_tool_names
-    from orchestrator_agent.tool_names import LIST_WORKFLOWS_TOOL, START_WORKFLOW_FORM_TOOL
+    from orchestrator_agent.tool_names import LIST_WORKFLOWS_TOOL, START_WORKFLOW_FORM_TOOL, START_WORKFLOW_TOOL
 
     spec = {s.id: s for s in load_plugin_specs()}["workflow"]
     assert spec.artifact is None
     assert spec.advertise is True
     assert owned_tool_names(spec) == {LIST_WORKFLOWS_TOOL, START_WORKFLOW_FORM_TOOL}
-    assert "page tools" in spec.instructions and "asks for their approval" in spec.instructions
+    instructions = " ".join(spec.instructions.split())
+    assert f"`{START_WORKFLOW_FORM_TOOL}`" in instructions
+    assert "page instructions" in instructions
+    assert f"`{START_WORKFLOW_TOOL}` for the person's approval" in instructions
 
 
 def test_spec_round_trips_through_json():
