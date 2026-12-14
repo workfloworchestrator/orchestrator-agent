@@ -115,6 +115,11 @@ convention = "google"
 known-third-party = ["pydantic"]
 known-first-party = ["orchestrator_agent"]
 
+# The generated protobuf stubs of kagent's private runtime API (scripts/gen_substrate_stubs.py) are machine output that
+# nothing is meant to cover line by line; they would only dilute the coverage of the code written by hand.
+[tool.coverage.run]
+omit = ["*/orchestrator_agent/substrate/stubs/*"]
+
 [tool.pytest.ini_options]
 norecursedirs = ".git build dist *.egg __pycache__ .cache .venv"
 testpaths = ["tests"]
