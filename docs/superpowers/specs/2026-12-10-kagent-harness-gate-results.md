@@ -40,6 +40,13 @@ design (no `/data`, no person-token carrier, the gateway rejects the runtime), s
 
    **Answer:**
 
+7. Workflow approval (send `approve`): does kagent activate its HITL extension on the send (`hitl: extension=True`) and
+   show the `tool_approval_request` to the person? Does the answer come back on the same task, with the extension
+   activated again, the decision under `https://kagent.dev/extensions/hitl/v1` (the reply's `hitl:` line), and the
+   person's bearer (its `iss`) on the reply's `headers:` line?
+
+   **Answer:**
+
 ## Decision
 
 **Continue with Task 9 / revise the design:**

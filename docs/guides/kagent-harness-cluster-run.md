@@ -21,7 +21,11 @@ agent, so kagent treats it as a BYO runtime, but it does nothing else: each mess
 `/data/gate/log.txt`, and the task completes with the number of lines in that file. It records the **names** of the
 request headers it receives (never their values, except whether `authorization` holds a bearer, the `x-user-id`, and
 the bearer's unverified `iss`, `aud` and `azp` claims; never the token itself), and whether a TCP connection to each
-host in `GATE_PROBE_HOSTS` opens.
+host in `GATE_PROBE_HOSTS` opens. For a message that activates kagent's HITL extension or carries metadata it adds a
+`hitl:` line: whether the extension was requested, the task id, and the shape of the message metadata (its keys, each
+value only as its type). The message `approve` ends its turn the way the agent ends one whose workflow start waits for
+approval: `input-required`, with a `tool_approval_request` for a `start_workflow` call under
+`https://kagent.dev/extensions/hitl/v1`.
 
 ### Build and push the gate image
 
@@ -59,18 +63,24 @@ host in `GATE_PROBE_HOSTS` opens.
 ### Try it
 
 4. Create a Session on that Agent and send a message, for example `hello`. The task should complete with
-   `log.txt has 4 lines` with two probed hosts: one line for the message, one for the headers and one for each probed host.
+   `log.txt has 4 lines` with two probed hosts: one line for the message, one for the headers and one for each probed host
+   (5 when kagent activates the HITL extension or sends message metadata: the `hitl:` line).
 5. Send `sleep 120`. The gate records the message and holds the turn open for 120 seconds, so you can try the next
    two steps while it runs.
 6. While the turn sleeps, send a second message to the same Session.
 7. While the turn sleeps, delete the pod that hosts the Actor.
 8. Create a checkpoint, send another message, restore the checkpoint, and send a message again. Fork the Session
    from the checkpoint and send a message to the fork.
+9. Send `approve`, from the chat a person uses (as a person would ask the agent to start a workflow). The task ends in
+   `input-required` with a request to approve *Start workflow gate_check with these values?*. See whether kagent shows
+   that approval to the person. Approve it; then, on another `approve`, reject it with a reason. Each answer arrives as
+   a message on the same task, which the gate records (with a `hitl:` line holding the decision's shape) and
+   completes. Nothing is started anywhere: the gate has no Core.
 
 ### Record the answers
 
 Fill in `docs/superpowers/specs/2026-12-10-kagent-harness-gate-results.md`: the date, the cluster and kagent version,
-the gate image digest and who ran it, then these six questions. If an answer contradicts the design (no `/data`, no
+the gate image digest and who ran it, then these seven questions. If an answer contradicts the design (no `/data`, no
 carrier for the person's token, the gateway rejects the runtime), stop and revise the design before going on.
 
 | # | Question | Where you see it |
@@ -81,6 +91,7 @@ carrier for the person's token, the gateway rejects the runtime), stop and revis
 | 4 | Which of Core, the LLM endpoint and Postgres can the Actor reach, and how does a BYO Actor get an LLM key (the `kagent-credential-injected` placeholder from a `ModelConfig`, or something else)? | The `probe` lines of `log.txt`, also in the pod's log; add Postgres to `GATE_PROBE_HOSTS` to learn it |
 | 5 | When the pod is deleted mid-turn: is the turn refused or aborted with the resend message, and does a second SIGTERM end the process under uvicorn? | Step 7 |
 | 6 | Does a concurrent second send get the busy refusal (`session already has active work`)? | Step 6 |
+| 7 | Workflow approval: does kagent activate the HITL extension on the send (`hitl: extension=True` on the `approve` message) and show its `tool_approval_request` to the person? Does the answer come back on the **same task**, with the extension activated again (`extension=True` on the reply's `hitl:` line), the decision under the extension's URI (`metadata={'https://kagent.dev/extensions/hitl/v1': {'approvals': [...], 'type': 'str'}}`), and the person's bearer (its `iss`) on the reply's `headers:` line? | Step 9; the `hitl:` and `headers:` lines of `log.txt` |
 
 The gate writes the headers and the probe results to `/data/gate/log.txt`, and only the line count comes back in the
 reply, so you need a way to read that file on the Actor (a shell into it, or a mounted snapshot). If your cluster
@@ -98,6 +109,10 @@ probe core.example:8080: ok
 Where the gate shows that no header carries the person's token, the agent can still read it from the message
 metadata (`auth_token`) when the caller sends it there; with neither, every Core call fails closed, and that is a
 decision to bring back to the owner of the design before part B.
+
+For question 7: without the extension on the send, the agent prepares a form and never starts it; without it on the
+reply, an approved start is closed as *prepared*; without the person's token on the reply, every approval fails. Each
+of those is a decision to bring back to the owner of the design before part B, as for the token.
 
 ## B. The acceptance run
 
@@ -151,7 +166,21 @@ Each step names what you should observe. Write down what you saw, including when
    (should the runtime settle a `failed` task itself) is taken on this observation. If kagent instead accepted the send
    at once, or kept refusing after the idle report, note that as a finding.
 
-The acceptance run has **passed** when steps 2 and 5 to 8 give the observations above, and step 9 is recorded. Record the outcome, with the
+10. **Start a workflow, with the person's approval.** Use a test subscription you may change and a small workflow, for
+    example *Change the note of subscription `<id>` to "acceptance run"* (`modify_note`). The agent fills the form in
+    the conversation. *Observe:* the task ends in `input-required` and kagent shows the `tool_approval_request` for
+    `start_workflow` with the values to the person. **Approve** it: the answer resumes the same task, which completes
+    with the started process, and Core's audit trail (the process's `created_by`) names **that person**. Ask for the
+    same change again and **reject** it without a reason: the form closes and nothing is started in Core. Ask again,
+    and answer the approval **without a token** (the reply alone, the way part A found the token travels, left out):
+    *Observe:* the task FAILS with `No person's token reached the agent; Core is not called as the service.`, nothing
+    reaches Core, and the next send (with the token) shows the same approval again. If kagent does not activate the
+    extension on the send or the reply (gate question 7), write down what the agent answered instead (*prepared*, not
+    started). A failed boundary save after an approved start (the guide's known limitation: a second approval of the
+    same start would start a second process) cannot be provoked on purpose on a cluster; if a turn that started a
+    process ever fails to settle, check whether Core shows one process or two, and note it as a finding.
+
+The acceptance run has **passed** when steps 2, 5 to 8 and 10 give the observations above, and step 9 is recorded. Record the outcome, with the
 date, the kagent version and the image digest, in
 `docs/superpowers/specs/2026-12-10-kagent-harness-gate-results.md`.
 

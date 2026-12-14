@@ -26,6 +26,10 @@
 #  4. State. The agent keeps its conversation memory under /data (SUBSTRATE_DATA_DIR) so that checkpoints and forks
 #     carry it. Whether /data is mounted for a BYO workload, and snapshotted with the Actor, is unconfirmed; the agent
 #     refuses to start when /data is missing or not writable.
+#  5. Workflow approval. Starting a workflow (the agent's one write to Core) needs kagent to activate its HITL
+#     extension (https://kagent.dev/extensions/hitl/v1) on the send that fills the form and on the reply that
+#     approves it, and that reply to carry the person's token. Whether kagent does either for a Session is
+#     unconfirmed: without the extension a form is prepared, never started; without the token every approval fails.
 apiVersion: api.kagent.dev/v1alpha3
 kind: Harness
 metadata:

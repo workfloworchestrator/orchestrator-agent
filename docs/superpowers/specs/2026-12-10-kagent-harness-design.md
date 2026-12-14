@@ -227,6 +227,12 @@ validated as `session-<uuid>`.
   (`snapshot_data`), so `read_state`'s tolerance for older shapes is reused.
 - **Ordering:** the state is written before the final event is published and before `SettleTask`, so a checkpoint
   taken at any boundary contains the turn's memory.
+- **Memory behind kagent is safe for reads, not for the one Core write** *(added 2026-12-14, after review)*: a turn
+  whose boundary does not settle keeps no memory, also when it already called Core. A failed boundary after an
+  approved start (`create_workflow` ran, then the `completed` `UpdateTask` or the commit failed) leaves the memory at
+  "waiting for approval", and approving the start shown again can lead to a second start. Open decision, recorded in
+  the guide's known limitations: record the started process and commit it even when the boundary fails, or have the
+  start check Core for a process it already started.
 - With one active turn per Session the merge step (`merge_turn`) is a no-op in this mode.
 - Everything Postgres was used for besides conversation memory (read from `run_turn`'s use of `db.session`) is decided
   by the builder. **Preferred:** if nothing else needs it, `DATABASE_URI` is not required in substrate mode, which
@@ -346,6 +352,9 @@ and lifecycle, then the artefact and docs.
   policies. Core's MCP and API, the LLM endpoint, and (if still needed) Postgres must be allowed.
 - Whether one Session can receive calls for several parent chats (decides whether per-conversation files matter or
   there is effectively one).
+- *(added 2026-12-14)* Whether kagent activates its HITL extension on a Session's sends (the one that fills a form and
+  the reply that approves its start) and whether that reply carries the person's token: without them a workflow is
+  never started (gate question 7, acceptance step 10).
 
 ## Risks
 

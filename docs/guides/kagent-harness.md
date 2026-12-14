@@ -10,7 +10,7 @@ agent's **substrate mode**. To let a kagent agent call the agent as a remote too
     and the source of its own runtime. kagent is alpha, and **nothing here has run on a kagent 1.0 cluster yet**. The
     cluster check (the *gate*) and the acceptance run are still to be done by the owner of the cluster, with
     [the cluster runbook](kagent-harness-cluster-run.md). The work is not done until the acceptance run has passed.
-    Four facts that the cluster has to settle are listed under [What is not known yet](#what-is-not-known-yet).
+    Five facts that the cluster has to settle are listed under [What is not known yet](#what-is-not-known-yet).
 
 ## What it is
 
@@ -138,8 +138,9 @@ No person's token reached the agent; Core is not called as the service.
 
 and nothing is sent to Core. Standalone mode falls back to the service account's token in that case; substrate mode
 does not. The one call made without a person is the check of Core's tool list at startup. The token is checked before
-anything else of the request: a message that answers a waiting approval without a token fails the same way, and the
-approval waits on.
+anything else of the request: a message that answers a waiting approval without a token fails the same way. That task
+is then `failed` and nothing was started; the start still waits in the conversation's memory, so the person sends
+again (with their token) and is shown the approval again.
 
 ## Workflow approval
 
@@ -153,8 +154,13 @@ have a form prepared, not started.
   has settled, like any other turn's; the answer, a new turn on the same task, starts from it.
 - A message on the paused task that carries no decision shows the waiting start again and runs nothing; its memory is
   left as it was.
-- Whether kagent's gateway activates the extension on the sends of a Session is **not confirmed** yet. Without it a
-  form is prepared, not started.
+- The reply must activate the extension too, not only the send that paused. A reply without it reaches the start as
+  a caller that cannot approve: an approved start is then closed as *prepared*, and nothing is started.
+- The reply must carry the person's token as every send does (see [Who Core sees](#who-core-sees)).
+- Whether kagent's gateway activates the extension on the sends of a Session, the first one and the reply, and
+  whether the reply carries the person's token, is **not confirmed** yet (item 5 of
+  [What is not known yet](#what-is-not-known-yet)). Without the extension a form is prepared, not started; without
+  the token every approval fails.
 
 ## Known limitations
 
@@ -189,6 +195,17 @@ have a form prepared, not started.
   **not yet confirmed on a cluster**. Step 9 of the [acceptance run](kagent-harness-cluster-run.md#b-the-acceptance-run)
   observes only the first case (the SDK's own `failed`); the second cannot be provoked on purpose with the gate, so
   it stays unverified until it is seen, and it is the worse of the two.
+- **A start can run twice after a failed boundary of the approving turn.** The memory may be behind kagent: that is
+  safe for reads, not for the one write to Core. The sequence: the person approves; the turn calls `create_workflow`
+  and Core starts the process; the turn's `completed` boundary `UpdateTask` then fails (or its commit does), so the
+  task store discards the turn's staged memory, in which the form was closed and the start answered. The memory is
+  back at *waiting for approval*: the next send shows the same start again, and approving it starts a second process.
+  The same holds in standalone mode when the turn's database commit fails after the start. It cannot be provoked on
+  purpose on a cluster; see the open decision below.
+- **Open decision: a start that survives a failed boundary.** Making the start run once needs a design decision, and
+  it touches the form-fill skill's start: either record the started process in the memory and commit that part even
+  when the boundary fails, or have the start ask Core for a process it already started for this form before it starts
+  one. Until then the limitation above stands.
 - **Open decision:** whether the runtime should itself save and settle a `failed` task once the agent has stopped, for
   a turn kagent never saw a settled final state for, so that kagent frees the Session at once. It matters most for the
   second case above, where nothing else frees the Session short of a restart. It is left until step 9 of the
@@ -211,7 +228,7 @@ have a form prepared, not started.
 
 ## What is not known yet
 
-These four things decide whether the mode works on a real cluster. The code and manifests do not guess them; each is
+These five things decide whether the mode works on a real cluster. The code and manifests do not guess them; each is
 stated as unconfirmed in the manifests too.
 
 1. **How a BYO Actor gets its credentials.** A Harness `env` takes literal values only, so no API key can be set
@@ -228,10 +245,14 @@ stated as unconfirmed in the manifests too.
    unconfirmed. Kagent's Agent has an `egressPolicyRefs` field that names `EgressPolicy` resources; whether it applies
    to a BYO Actor is unconfirmed, and `deploy/kagent/agent.example.yaml` only points at it in a comment.
 4. **`/data`.** Whether it is mounted for a BYO workload, its size and how it is snapshotted.
+5. **Workflow approval.** The one way the agent writes to Core (starting a workflow) needs kagent to activate its HITL
+   extension on the send that fills the form and on the reply that decides, and the reply to carry the person's
+   token. Whether kagent does either for a Session is unconfirmed. Without the extension forms are prepared and never
+   started; without the token every approval fails.
 
 ## Status of the cluster work
 
-- The **cluster gate** (a first check with a throwaway app that answers the four questions above) has **not been run**.
+- The **cluster gate** (a first check with a throwaway app that answers the five questions above) has **not been run**.
   The gate app is still in the repository as `src/orchestrator_agent/substrate/gate.py`, and the results document
   `docs/superpowers/specs/2026-12-10-kagent-harness-gate-results.md` is still the empty template.
 - The **acceptance run** has **not been run**.
