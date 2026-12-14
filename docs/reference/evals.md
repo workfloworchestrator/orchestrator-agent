@@ -9,8 +9,9 @@ arguments, and what the last call returned. See [Understanding agent evaluations
 
 ## Dataset
 
-`wfo_search_dataset.yaml` is a hand-curated set of cases in the native pydantic-evals schema. Each case pairs a
-user question with evaluators. Cases refer to the deterministic seed data in `docker/core/seed.py`.
+`wfo_search_dataset.yaml` is a hand-curated set of cases in the native pydantic-evals schema. Each case pairs
+a single request or a list of consecutive user turns with evaluators. Cases refer to the deterministic seed data in
+`docker/core/seed.py`. Each attempt has its own conversation. Tool trajectories and the call budget span all turns.
 `metadata.failure_modes` tags the shape of the task and `metadata.curation_note` explains why the expected
 trajectory is the ideal one.
 
@@ -25,7 +26,8 @@ command used after editing cases.
 | `TrajectoryMatch(order='exact')` | The tool-call sequence, exactly. Used where one route is right, including negative examples with an empty expected trajectory |
 | `TrajectoryMatch(order='in_order')` | F1 over the longest common subsequence, so a rule-consistent detour earns partial credit |
 | `ArgumentCorrectness(match_mode='subset')` | Expected top-level arguments of one call; expected nested values must match in full. The default occurrence is the first successful call |
-| `ToolResultContains` | The outcome: the last successful call to a tool returned every expected string and none of the excluded ones. Defined in `evals/evaluators.py`; strings are matched against the result as compact JSON |
+| `ToolResultContains` | The last successful call among the named tools returned every expected string and none of the excluded ones in compact JSON. Optional `turn` limits the check to one user turn, counting from 1. The outcome column requires every result check to pass. |
+| `HasMatchingSpan` | Checks the recorded spans. In `form-fill-from-earlier-lookups`, the `NoRepeatedLookup` assertion in the saved report flags a fresh lookup on the third turn, separately from the form outcome. |
 | `MaxToolCalls(8)` | Dataset-wide budget of locally executed tool-call attempts, including failed attempts by default |
 
 The route evaluators judge how the agent got there; `ToolResultContains` judges whether it got the right data. They

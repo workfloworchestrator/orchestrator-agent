@@ -306,8 +306,8 @@ cases:
     - form-fill
     curation_note: A create request is a workflow start, and it names every required
       field of the one-page form, so the route is list, open, submit, start with no
-      question in between. Nothing starts; the eval caller cannot approve, so the start
-      call only reports the form as prepared.
+      question in between. Nothing starts; the eval caller cannot approve, so the
+      start call only reports the form as prepared.
   expected_output: null
   evaluators:
   - TrajectoryMatch:
@@ -328,10 +328,10 @@ cases:
     failure_modes:
     - form-fill
     - workflow-handoff
-    curation_note: The workflow is a system task, and the request names neither a target
-      nor the word task, so a listing filtered on a guess finds nothing and costs a second
-      listing. The task's one page has nothing to ask; nothing starts, the eval caller
-      cannot approve.
+    curation_note: The workflow is a system task, and the request names neither a
+      target nor the word task, so a listing filtered on a guess finds nothing and
+      costs a second listing. The task's one page has nothing to ask; nothing starts,
+      the eval caller cannot approve.
   expected_output: null
   evaluators:
   - TrajectoryMatch:
@@ -348,9 +348,9 @@ cases:
   metadata:
     failure_modes:
     - form-fill
-    curation_note: The customer is one of thirty behind a route that searches and never
-      gives its whole list, so its id is found with the options search before the page
-      is submitted; a name is never submitted as the value.
+    curation_note: The customer is one of thirty behind a route that searches and
+      never gives its whole list, so its id is found with the options search before
+      the page is submitted; a name is never submitted as the value.
   expected_output: null
   evaluators:
   - TrajectoryMatch:
@@ -364,6 +364,72 @@ cases:
       expected_arguments:
         customer_id: cust-07
         speed: 10G
+- name: form-fill-from-earlier-lookups
+  inputs:
+  - What vendor does the node on subscription aa1b2c3d-0000-4000-8000-000000000002
+    use?
+  - What's the node name on subscription aa1b2c3d-0000-4000-8000-000000000001?
+  - Create a new node with the first node's vendor and the second node's name with
+    -backup appended.
+  metadata:
+    failure_modes:
+    - multi-turn
+    - entity-lookup
+    - form-fill
+    curation_note: Both subscription headers contain the needed facts. A domain model
+      also works. Combine the two earlier results without asking again or repeating
+      the lookups. The eval caller cannot approve, so the workflow must stop at prepared.
+  expected_output: null
+  evaluators:
+  - TrajectoryMatch:
+    - resolve_entity
+    - resolve_entity
+    - list_workflows
+    - start_workflow_form
+    - submit_page
+    - start_workflow
+  - ToolResultContains:
+      tool_name:
+      - resolve_entity
+      - get_subscription_domain_model
+      contains:
+      - node Nokia
+      - node ams002 (active)
+      turn: 1
+  - ToolResultContains:
+      tool_name:
+      - resolve_entity
+      - get_subscription_domain_model
+      contains:
+      - node Cisco
+      - node asd001 (active)
+      turn: 2
+  - HasMatchingSpan:
+      query:
+        has_attributes:
+          eval.turn: 3
+        no_descendant_has:
+          or_:
+          - has_attributes:
+              gen_ai.tool.name: resolve_entity
+          - has_attributes:
+              gen_ai.tool.name: get_subscription_domain_model
+          - has_attributes:
+              gen_ai.tool.name: search
+      evaluation_name: NoRepeatedLookup
+  - ArgumentCorrectness:
+      tool_name: submit_page
+      expected_arguments:
+        node_name: asd001-backup
+        vendor: Nokia
+  - ToolResultContains:
+      tool_name: start_workflow
+      contains:
+      - '"status":"prepared"'
+      - '"workflow_key":"create_node"'
+      - '"node_name":"asd001-backup"'
+      - '"vendor":"Nokia"'
+      turn: 3
 evaluators:
 - MaxToolCalls: 8
 report_evaluators: []

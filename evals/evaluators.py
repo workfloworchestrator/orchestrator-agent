@@ -6,8 +6,13 @@ route produced, so a run that reaches the right data by a different route is not
 
 import json
 from dataclasses import dataclass, field
+from typing import Annotated
 
+from pydantic import Field, PositiveInt
 from pydantic_evals.evaluators import EvaluationReason, Evaluator, EvaluatorContext
+
+EvalInput = str | Annotated[list[str], Field(min_length=2)]
+TURN_ATTRIBUTE = "eval.turn"
 
 _TOOL_NAME = "gen_ai.tool.name"
 # The instrumentation versions of pydantic-ai record a tool's return value under different attribute names
@@ -32,20 +37,28 @@ def _compact(recorded: object) -> str:
 class ToolResultContains(Evaluator[object, object, object]):
     """Pass when the last successful call to ``tool_name`` returned every string in ``contains`` and none in ``excludes``.
 
-    The last call is the one whose result the person ends up seeing. Strings are matched against the result as compact
-    JSON (no spaces after ``:`` or ``,``).
+    When several tools can supply the same facts, check the last result among them. A turn is one-based.
+    Strings are matched against the result as compact JSON (no spaces after ``:`` or ``,``).
     """
 
-    tool_name: str
+    tool_name: str | list[str]
     contains: list[str] = field(default_factory=list)
     excludes: list[str] = field(default_factory=list)
+    turn: PositiveInt | None = None
+
+    def get_default_evaluation_name(self) -> str:
+        name = super().get_default_evaluation_name()
+        return name if self.turn is None else f"{name}[{self.turn}]"
 
     def evaluate(self, ctx: EvaluatorContext[object, object, object]) -> EvaluationReason:
+        names = [self.tool_name] if isinstance(self.tool_name, str) else self.tool_name
         calls = sorted(
             (
                 node
                 for node in ctx.span_tree
-                if node.attributes.get(_TOOL_NAME) == self.tool_name and node.status != "error"
+                if node.attributes.get(_TOOL_NAME) in names and node.status != "error"
+                if self.turn is None
+                or any(parent.attributes.get(TURN_ATTRIBUTE) == self.turn for parent in node.ancestors)
             ),
             key=lambda node: node.start_timestamp,
         )

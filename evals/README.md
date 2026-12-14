@@ -42,13 +42,19 @@ route match and the argument-correctness pass rate averaged over the runs.
 ## The dataset
 
 `wfo_search_dataset.yaml` is the hand-curated golden set in pydantic-evals'
-native schema. Each case pairs a user question with built-in evaluators:
+native schema. Use a string for one request or a list of strings for successive
+turns in the same conversation. Each attempt starts with fresh state. The runner
+replays the agent's message history between turns and records the final answer.
+For example, `form-fill-from-earlier-lookups` combines facts from two lookups
+to prepare a workflow on the third turn.
 
 | Evaluator | What it asserts |
 | --- | --- |
 | `TrajectoryMatch(order='exact')` | The tool-call sequence, byte-for-byte (binary). Used where exactly one route is right — including negative examples with an empty expected trajectory. |
 | `TrajectoryMatch(order='in_order')` | F1 over the longest common subsequence — partial credit where a rule-consistent detour exists (e.g. `get_valid_operators` before a filtered search). |
 | `ArgumentCorrectness(match_mode='subset')` | The prompt-influenced arguments of one call: entity type, identifiers passed through verbatim. |
+| `ToolResultContains` | The last successful result among the named tools, optionally within a specific turn (counting from 1). All result checks must pass for the case outcome to pass. |
+| `HasMatchingSpan` | Checks for a matching span. The saved report shows `NoRepeatedLookup` separately from the form outcome. |
 | `MaxToolCalls(8)` (dataset-wide) | The prompt's call-budget discipline. |
 
 Cases reference the deterministic seed data in `docker/core/seed.py`;
@@ -61,9 +67,12 @@ The file is kept in pydantic-evals' canonical serialized form: the
 round-trip the file to restore canonical form and refresh the schema:
 
 ```bash
-uv run python -c "from pydantic_evals import Dataset; \
-  Dataset[str, str].from_file('wfo_search_dataset.yaml').to_file('wfo_search_dataset.yaml')"
-``` Tool calls are read from the
+uv run python -c "from evaluators import EvalInput, ToolResultContains; from pydantic_evals import Dataset; \
+  d = Dataset[EvalInput, str].from_file('wfo_search_dataset.yaml', custom_evaluator_types=[ToolResultContains]); \
+  d.to_file('wfo_search_dataset.yaml', custom_evaluator_types=[ToolResultContains])"
+```
+
+Tool calls are read from the
 OpenTelemetry spans pydantic-ai emits (`Agent.instrument_all()` +
 an SDK tracer provider, both set up by `run_eval.py`).
 
@@ -78,8 +87,6 @@ Kept out until needed, as custom evaluators when they come:
 - **Paired-bootstrap significance testing** — the statistically rigorous
   comparator; the committed-baseline comparison below uses a plain tolerance
   instead until noise proves it insufficient.
-- **Multi-turn sessions** — a case's task function can run several turns
-  in-process when a scenario requires it.
 
 ## Baseline
 
