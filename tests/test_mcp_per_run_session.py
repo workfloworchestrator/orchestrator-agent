@@ -9,25 +9,31 @@ it, which core would then judge (and audit) as the wrong person.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import os
 import socket
 import threading
 import time
-from collections.abc import Callable, Iterator
-from typing import Any
+from collections.abc import Callable, Iterator, Sequence
+from typing import Any, cast
+from unittest.mock import AsyncMock
 
 os.environ.setdefault("DATABASE_URI", "postgresql://test:test@localhost:5432/test")
 
 import pytest
 import uvicorn
 from mcp.server.fastmcp import Context, FastMCP
+from orchestrator.core.schemas.mcp_tools import WorkflowFormPage
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ToolReturnPart
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.ui import StateDeps
 
+from orchestrator_agent.auth import token_manager
 from orchestrator_agent.form_fill import FormFillCapability, FormFillSkill
+from orchestrator_agent.form_fill.tools import FormDeps, PageToolset
 from orchestrator_agent.mcp_client import (
     bind_outbound_token,
     build_core_toolset,
@@ -35,6 +41,14 @@ from orchestrator_agent.mcp_client import (
     is_no_person_token,
     run_copy,
 )
+from orchestrator_agent.state import FormFillSession, FormPhase, SearchState
+from orchestrator_agent.tool_names import (
+    CREATE_WORKFLOW_TOOL,
+    GET_WORKFLOW_FORM_OPTIONS_TOOL,
+    SEARCH_OPTIONS_TOOL,
+    START_WORKFLOW_TOOL,
+)
+from tests.substrate_fakes import within
 
 SLOW = 0.3  # long enough for runs started a moment apart to overlap
 
@@ -51,6 +65,8 @@ def _header(ctx: Context[Any, Any, Any], name: str) -> str:
 
 
 _CORE_REQUESTS: list[str] = []  # the path of each HTTP request the fake core received
+_CORE_BEARERS: list[str] = []  # the Authorization header of each of those requests ("<none>" without one)
+_CORE_FORM_CALLS: list[tuple[str, str]] = []  # each form tool core answered, with the Authorization it was called with
 
 
 def _recording(app: Any) -> Any:
@@ -59,6 +75,7 @@ def _recording(app: Any) -> Any:
     async def recorded(scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] == "http":
             _CORE_REQUESTS.append(scope["path"])
+            _CORE_BEARERS.append(dict(scope["headers"]).get(b"authorization", b"<none>").decode())
         await app(scope, receive, send)
 
     return recorded
@@ -78,6 +95,27 @@ def core_url() -> Iterator[str]:
     @fake_core.tool()
     async def session(ctx: Context[Any, Any, Any]) -> str:
         return _header(ctx, "mcp-session-id")
+
+    # The form tools the form-fill skill calls: the option search and the start.
+    @fake_core.tool()
+    async def get_workflow_form_options(
+        ctx: Context[Any, Any, Any],
+        workflow_key: str,
+        field: str,
+        page_inputs: list[dict[str, Any]] | None = None,
+        search: str | None = None,
+        page_values: dict[str, Any] | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        _CORE_FORM_CALLS.append((GET_WORKFLOW_FORM_OPTIONS_TOOL, _header(ctx, "authorization")))
+        return {"field": field, "options": [{"value": "c-1", "label": "Alder"}], "total": 1}
+
+    @fake_core.tool()
+    async def create_workflow(
+        ctx: Context[Any, Any, Any], workflow_key: str, json_data: list[dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
+        _CORE_FORM_CALLS.append((CREATE_WORKFLOW_TOOL, _header(ctx, "authorization")))
+        return {"id": "8a3c3c7e-6a7a-4a4a-9a9a-0a0a0a0a0a0a"}
 
     server = uvicorn.Server(
         uvicorn.Config(_recording(fake_core.streamable_http_app()), host="127.0.0.1", port=port, log_level="error")
@@ -207,6 +245,8 @@ async def test_the_tool_list_is_readable_outside_a_run(toolset):
 @pytest.fixture
 def core_requests() -> list[str]:
     _CORE_REQUESTS.clear()
+    _CORE_BEARERS.clear()
+    _CORE_FORM_CALLS.clear()
     return _CORE_REQUESTS
 
 
@@ -315,3 +355,153 @@ async def test_forbidden_service_token_refuses_the_form_fill_skills_call_with_no
     assert is_no_person_token(raised.value), repr(raised.value)
     assert core_requests == []
     assert calls_core.seen == []
+
+
+# --- The form's own tools as the run calls them (``PageToolset.call_tool``): the option search and the start --------
+
+# A page with one field whose options core searches (``optionsSource``), as the search tool needs it.
+_SOURCED_PAGE = {
+    "page": 0,
+    "complete": False,
+    "status": "next",
+    "schema": {
+        "type": "object",
+        "title": "Sourced",
+        "properties": {"customer_id": {"type": "string", "title": "Customer", "optionsSource": {"url": "/customers"}}},
+        "required": ["customer_id"],
+    },
+}
+
+
+def _gathering() -> FormFillSession:
+    return FormFillSession(
+        workflow_key="create_sourced",
+        status=FormPhase.GATHERING,
+        pages=[WorkflowFormPage.model_validate(_SOURCED_PAGE)],
+    )
+
+
+def _confirming() -> FormFillSession:
+    return FormFillSession(
+        workflow_key="create_sourced", status=FormPhase.CONFIRMING, page_inputs=[{"customer_id": "c-1"}]
+    )
+
+
+# Each form tool with the form it needs open and what the model sends it.
+_FORM_TOOLS: dict[str, tuple[Callable[[], FormFillSession], dict[str, Any]]] = {
+    SEARCH_OPTIONS_TOOL: (_gathering, {"field": "customer_id", "words": "al"}),
+    START_WORKFLOW_TOOL: (_confirming, {}),
+}
+
+
+class _FormToolsCallCore(AbstractCapability[FormDeps]):
+    """In the run, before its first model request: the form tools ``tools``, called as the run calls them.
+
+    The start is called approved, by a caller that can show an approval: what runs once the person approved.
+    Each result is noted with the form as the call left it.
+    """
+
+    def __init__(self, toolset: Any, tools: Sequence[str]) -> None:
+        form_fill = FormFillCapability(FormFillSkill(), toolset)
+        self.pages = PageToolset(form_fill.skill, form_fill._call_core)
+        self.tools = tools
+        self.results: dict[str, tuple[Any, FormFillSession | None]] = {}
+
+    async def before_model_request(
+        self, ctx: RunContext[FormDeps], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if not self.results:
+            self.results = {name: await self._call(ctx, name) for name in self.tools}
+        return request_context
+
+    async def _call(self, ctx: RunContext[FormDeps], name: str) -> tuple[Any, FormFillSession | None]:
+        opened, args = _FORM_TOOLS[name]
+        state = ctx.deps.state
+        state.form_fill, state.hitl = opened(), True
+        approved = dataclasses.replace(ctx, tool_call_approved=True)
+        return await self.pages.call_tool(name, args, approved, cast(Any, None)), state.form_fill
+
+
+def _form_agent(toolset: Any, calls: _FormToolsCallCore, *, with_the_core_toolset: bool) -> Agent[FormDeps, str]:
+    return Agent(
+        TestModel(call_tools=[]),
+        deps_type=FormDeps,
+        toolsets=[toolset] if with_the_core_toolset else [],
+        capabilities=[calls],
+    )
+
+
+@pytest.fixture
+def service_token_read(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    """The token manager's reads of the service token, each failing the test: none may happen."""
+    read = AsyncMock(side_effect=AssertionError("the service token was read"))
+    monkeypatch.setattr(token_manager, "get_token", read)
+    monkeypatch.setattr(token_manager, "refresh_token", read)
+    return read
+
+
+_OWN_OR_OPENED_SESSION = [
+    pytest.param(True, id="over-the-runs-own-session"),
+    pytest.param(False, id="over-a-session-opened-for-the-bound-person"),
+]
+
+
+@pytest.mark.parametrize("with_the_core_toolset", _OWN_OR_OPENED_SESSION)
+async def test_the_form_tools_search_and_start_as_the_person_and_never_read_the_service_token(
+    toolset, core_requests, service_token_read, with_the_core_toolset
+):
+    forbid_service_token_for_runs()
+    calls = _FormToolsCallCore(toolset, (SEARCH_OPTIONS_TOOL, START_WORKFLOW_TOOL))
+    agent = _form_agent(toolset, calls, with_the_core_toolset=with_the_core_toolset)
+
+    with bind_outbound_token("token-A"):
+        await within(agent.run("start the workflow", deps=StateDeps(SearchState())))
+
+    (found, _), (started, form_after_the_start) = calls.results[SEARCH_OPTIONS_TOOL], calls.results[START_WORKFLOW_TOOL]
+    assert [option["value"] for option in found["options"]] == ["c-1"]
+    assert (started["status"], form_after_the_start) == ("started", None)
+    assert _CORE_FORM_CALLS == [
+        (GET_WORKFLOW_FORM_OPTIONS_TOOL, "Bearer token-A"),
+        (CREATE_WORKFLOW_TOOL, "Bearer token-A"),
+    ]
+    assert core_requests, "core was never called"
+    assert set(_CORE_BEARERS) == {"Bearer token-A"}  # every HTTP request, the session's own included
+    service_token_read.assert_not_awaited()
+
+
+@pytest.mark.parametrize("with_the_core_toolset", _OWN_OR_OPENED_SESSION)
+@pytest.mark.parametrize("blank", [pytest.param(None, id="no-token"), pytest.param("  ", id="blank-token")])
+async def test_the_form_tools_send_nothing_to_core_without_a_persons_token(
+    toolset, core_requests, service_token_read, with_the_core_toolset, blank
+):
+    forbid_service_token_for_runs()
+    calls = _FormToolsCallCore(toolset, (SEARCH_OPTIONS_TOOL, START_WORKFLOW_TOOL))
+    agent = _form_agent(toolset, calls, with_the_core_toolset=with_the_core_toolset)
+
+    with bind_outbound_token(blank), pytest.raises(Exception) as raised:  # noqa: PT011
+        await within(agent.run("start the workflow", deps=StateDeps(SearchState())))
+
+    # The run's own session, or the search's: whichever opens first is refused, and the run ends there.
+    assert is_no_person_token(raised.value), repr(raised.value)
+    assert core_requests == [] and _CORE_FORM_CALLS == []
+    assert START_WORKFLOW_TOOL not in calls.results
+    service_token_read.assert_not_awaited()
+
+
+@pytest.mark.parametrize("blank", [pytest.param(None, id="no-token"), pytest.param("  ", id="blank-token")])
+async def test_a_start_without_a_persons_token_sends_nothing_to_core(toolset, core_requests, service_token_read, blank):
+    """Only reachable without a session of the run's own (in a real run, the run's session is refused first)."""
+    forbid_service_token_for_runs()
+    calls = _FormToolsCallCore(toolset, (START_WORKFLOW_TOOL,))
+    agent = _form_agent(toolset, calls, with_the_core_toolset=False)
+
+    with bind_outbound_token(blank):
+        await within(agent.run("start the workflow", deps=StateDeps(SearchState())))
+
+    # Known gap, in the form-fill skill's start (``FormFillSkill.start``): it catches every failure of
+    # ``create_workflow`` and closes the form, so the refusal reaches the model as a failed start instead of failing
+    # the run. Not asserted here, on purpose: only that nothing reached core and the form is no longer open.
+    _, form_after_the_start = calls.results[START_WORKFLOW_TOOL]
+    assert form_after_the_start is None
+    assert core_requests == [] and _CORE_FORM_CALLS == []
+    service_token_read.assert_not_awaited()
