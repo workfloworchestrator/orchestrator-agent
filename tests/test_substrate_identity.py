@@ -188,3 +188,80 @@ def test_the_call_site_guard_sees_a_use_and_ignores_comments_and_strings(tmp_pat
     probe.write_text(source, encoding="utf-8")
 
     assert _service_token_uses(probe, tmp_path) == expected
+
+
+# --- Every HTTP client the agent opens to Core authenticates through the guarded auth flow ---------------------------
+
+# The one HTTP client that does not talk to Core: the client-credentials request to the identity provider (``auth.py``),
+# which is where the service token comes from.
+_NOT_CORE = {"auth.py"}
+_HTTP_CLIENTS = {"AsyncClient", "Client"}
+
+
+def _opens_an_http_client(node: ast.AST) -> bool:
+    match node:
+        case ast.Call(func=ast.Attribute(value=ast.Name(id="httpx" | "httpx2"), attr=attr)) if attr in _HTTP_CLIENTS:
+            return True
+        case ast.Call(func=ast.Name(id=name)) if name in _HTTP_CLIENTS:
+            return True
+        case _:
+            return False
+
+
+def _the_guarded_auth(keyword: ast.keyword) -> bool:
+    match keyword:
+        case ast.keyword(arg="auth", value=ast.Call(func=ast.Name(id="_ContextVarBearerAuth"))):
+            return True
+        case _:
+            return False
+
+
+def _http_clients(path: Path, root: Path) -> list[tuple[str, bool]]:
+    """Each HTTP client ``path`` opens, as ``<path>:<line>``, and whether its ``auth`` is ``_ContextVarBearerAuth``."""
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    return [
+        (f"{path.relative_to(root)}:{node.lineno}", any(map(_the_guarded_auth, node.keywords)))
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and _opens_an_http_client(node)
+    ]
+
+
+def _clients_to_core() -> list[tuple[str, bool]]:
+    return [
+        client
+        for path in sorted(_SOURCE.rglob("*.py"))
+        if path.relative_to(_SOURCE).as_posix() not in _NOT_CORE
+        for client in _http_clients(path, _SOURCE)
+    ]
+
+
+def test_every_http_client_to_core_authenticates_through_the_guarded_auth_flow():
+    clients = _clients_to_core()
+
+    assert [site for site, guarded in clients if not guarded] == []
+    # Not vacuous: Core's REST API (exports) and its GraphQL endpoint (relations) are the direct paths there are.
+    assert {site.partition(":")[0] for site, _ in clients} == {"core_api.py", "relations.py"}
+
+
+@pytest.mark.parametrize(
+    "source,expected",
+    [
+        pytest.param("c = httpx.AsyncClient(auth=_ContextVarBearerAuth())\n", [("probe.py:1", True)], id="guarded"),
+        pytest.param(
+            "c = httpx.AsyncClient(timeout=3, auth=_ContextVarBearerAuth(token))\n",
+            [("probe.py:1", True)],
+            id="guarded-with-a-token",
+        ),
+        pytest.param("c = httpx.AsyncClient()\n", [("probe.py:1", False)], id="no-auth"),
+        pytest.param("c = httpx.Client(auth=other)\n", [("probe.py:1", False)], id="another-auth"),
+        pytest.param("c = AsyncClient(headers=h)\n", [("probe.py:1", False)], id="imported-by-name"),
+        pytest.param("c = httpx2.AsyncClient()\n", [("probe.py:1", False)], id="httpx2"),
+        pytest.param("c = ControllerClient(url)\n", [], id="not-an-http-client"),
+        pytest.param('"httpx.AsyncClient()"\n', [], id="strings-are-ignored"),
+    ],
+)
+def test_the_http_client_guard_sees_each_client_and_its_auth(tmp_path, source, expected):
+    probe = tmp_path / "probe.py"
+    probe.write_text(source, encoding="utf-8")
+
+    assert _http_clients(probe, tmp_path) == expected

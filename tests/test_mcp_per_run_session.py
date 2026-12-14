@@ -27,6 +27,7 @@ from pydantic_ai.messages import ToolReturnPart
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.test import TestModel
 
+from orchestrator_agent.form_fill import FormFillCapability, FormFillSkill
 from orchestrator_agent.mcp_client import (
     bind_outbound_token,
     build_core_toolset,
@@ -257,3 +258,60 @@ async def test_forbidden_service_token_runs_for_a_person_as_that_person(toolset)
     forbid_service_token_for_runs()
 
     assert await _run_as(_agent(toolset), "token-A") == "Bearer token-A"
+
+
+# --- The form-fill skill's calls to core (its pages, option search and start): the same guard ------------------------
+
+
+class _FormFillCallsCore(AbstractCapability[None]):
+    """Calls core from inside the run the way every form-fill tool does: through ``FormFillCapability._call_core``."""
+
+    def __init__(self, toolset: Any) -> None:
+        self.form_fill = FormFillCapability(FormFillSkill(), toolset)
+        self.seen: list[str] = []
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        self.seen.append(str(await self.form_fill._call_core(ctx)("whoami", {})))
+        return request_context
+
+
+def _form_fill_agent(toolset: Any, calls_core: _FormFillCallsCore, *, with_the_core_toolset: bool) -> Agent[None, str]:
+    """A run whose form-fill calls go over its own session (the agent has core's toolset) or one opened for them."""
+    return Agent(
+        TestModel(call_tools=[]), toolsets=[toolset] if with_the_core_toolset else [], capabilities=[calls_core]
+    )
+
+
+@pytest.mark.parametrize(
+    "with_the_core_toolset",
+    [
+        pytest.param(True, id="over-the-runs-own-session"),
+        pytest.param(False, id="over-a-session-opened-for-the-bound-person"),
+    ],
+)
+async def test_forbidden_service_token_lets_the_form_fill_skill_call_core_as_the_person(toolset, with_the_core_toolset):
+    forbid_service_token_for_runs()
+    calls_core = _FormFillCallsCore(toolset)
+
+    with bind_outbound_token("token-A"):
+        await _form_fill_agent(toolset, calls_core, with_the_core_toolset=with_the_core_toolset).run("start a port")
+
+    assert calls_core.seen == ["Bearer token-A"]
+
+
+@pytest.mark.parametrize("blank", [pytest.param(None, id="no-token"), pytest.param("  ", id="blank-token")])
+async def test_forbidden_service_token_refuses_the_form_fill_skills_call_with_no_person_token(
+    toolset, core_requests, blank
+):
+    forbid_service_token_for_runs()
+    calls_core = _FormFillCallsCore(toolset)
+
+    with bind_outbound_token(blank), pytest.raises(Exception) as raised:  # noqa: PT011
+        # Without core's toolset the run opens nothing itself: the refusal is the form-fill call's own.
+        await _form_fill_agent(toolset, calls_core, with_the_core_toolset=False).run("start a port")
+
+    assert is_no_person_token(raised.value), repr(raised.value)
+    assert core_requests == []
+    assert calls_core.seen == []

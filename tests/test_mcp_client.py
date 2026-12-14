@@ -21,7 +21,7 @@ from pydantic_core import SchemaValidator, core_schema
 
 from orchestrator_agent import mcp_client
 from orchestrator_agent.auth import token_manager
-from orchestrator_agent.form_fill.widgets.source import CoreApi
+from orchestrator_agent.core_api import CoreApi
 from orchestrator_agent.mcp_client import (
     NoPersonTokenError,
     _ContextVarBearerAuth,
@@ -551,7 +551,7 @@ def test_is_no_person_token_terminates_on_a_cycle_that_holds_it():
     assert is_no_person_token(error) is True
 
 
-# --- The ban through the real paths: the form-option fetch and the GraphQL post --------------------------------------
+# --- The ban through the real paths: core's REST API (exports) and the GraphQL post -----------------------------------
 
 
 @pytest.fixture
@@ -571,7 +571,7 @@ def core_transport(core_requests):
 async def _core_api_get(transport):
     api = CoreApi("http://core", transport=transport)
     try:
-        return await api("/api/x")
+        return await api.get("/api/x")
     finally:
         await api.aclose()
 

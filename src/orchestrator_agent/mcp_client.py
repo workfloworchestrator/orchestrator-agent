@@ -37,7 +37,7 @@ person's token (a blank one is none) is refused rather than made as the service,
 exception is :func:`service_identity`, for the startup contract check, which lists tool definitions for no person.
 
 The refusal is a :class:`NoPersonTokenError`, but it does not always reach the caller as one. A direct HTTP call
-(:class:`CoreApi <orchestrator_agent.form_fill.widgets.source.CoreApi>`, GraphQL) raises it as it is; the MCP client
+(:class:`CoreApi <orchestrator_agent.core_api.CoreApi>`, GraphQL) raises it as it is; the MCP client
 wraps it: FastMCP raises a ``RuntimeError("Client failed to connect: ...")`` whose cause chain (inside an exception
 group) holds the ``NoPersonTokenError``. Use :func:`is_no_person_token` to recognise it whichever way it arrives;
 never test for the type alone.
