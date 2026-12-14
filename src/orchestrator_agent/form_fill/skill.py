@@ -29,6 +29,7 @@ from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from dataclasses import field as dc_field
+from datetime import UTC, datetime
 from typing import Any
 
 import structlog
@@ -40,6 +41,13 @@ from pydantic_ai import ApprovalRequired, ModelRetry
 from pydantic_forms.core import FormFieldError
 
 from orchestrator_agent.form_fill import session as fs
+from orchestrator_agent.form_fill.ledger import (
+    StartLedger,
+    StartLedgerError,
+    StartRecord,
+    bound_conversation,
+    ledger_digest,
+)
 from orchestrator_agent.form_fill.model import fields_of, options_of
 from orchestrator_agent.form_fill.pages import CallTool, approval, describe, fillable, obvious, page_of, searched
 from orchestrator_agent.mcp_client import caller_key, is_no_person_token
@@ -60,6 +68,8 @@ _WORKFLOW_LIST: TypeAdapter[list[WorkflowSchema]] = TypeAdapter(list[WorkflowSch
 _WORKFLOWS_TTL = 300.0  # seconds a caller's workflow catalogue is cached
 _CATALOGUES = 64  # the callers whose catalogue is kept at most (the least recently used goes first)
 
+_LedgerKey = tuple[StartLedger, str, str]  # where a start is recorded: the ledger, the conversation, the tool call
+
 MAX_FOUND = 50  # options a search answers with; a list that fits comes whole, for the model to pick from
 COMPLETE_NOTE = "Every page is accepted. Call start_workflow now: it asks the person to approve the start."
 CANNOT_APPROVE = "this client cannot approve a start, so nothing was started"
@@ -67,6 +77,8 @@ CANNOT_APPROVE = "this client cannot approve a start, so nothing was started"
 
 @dataclass
 class FormFillSkill:
+    # Where the approved starts are recorded, so the same approval replayed does not start twice; None: not recorded.
+    ledger: StartLedger | None = None
     # Core's catalogue as each caller was shown it (``mcp_client.caller_key``: a hash, never the token), with when it
     # was fetched; the least recently used is let go past ``_CATALOGUES``.
     _catalogues: OrderedDict[str, tuple[float, dict[str, str]]] = dc_field(
@@ -231,7 +243,9 @@ class FormFillSkill:
 
     # --- the start, which the person approves --------------------------------------------------------
 
-    async def start(self, state: SearchState, call_tool: CallTool, *, approved: bool) -> dict[str, Any]:
+    async def start(
+        self, state: SearchState, call_tool: CallTool, *, approved: bool, call_id: str | None = None
+    ) -> dict[str, Any]:
         """Start the workflow with exactly the accepted pages, once the person approved; what the model is told.
 
         Unapproved, the call stops the run for the person's decision (``ApprovalRequired``, with what a
@@ -241,6 +255,12 @@ class FormFillSkill:
         an answer the form is done whatever the answer looks like: in both cases it closes. A call refused because no
         person's token reached the agent (``is_no_person_token``; only once ``forbid_service_token_for_runs`` was
         called) sent nothing to core: it is raised, so the run fails and the form stays as it was.
+
+        With a ``ledger`` (substrate mode), an approved start that core answered is recorded under the conversation
+        and ``call_id`` before it returns, and the same call approved again gets that result back without a second
+        start (``form_fill.ledger``). When the ledger cannot tell, nothing is started and ``StartLedgerError`` fails
+        the run; when only the record fails, the start's result still goes back (core started it) and the failure is
+        logged.
         """
         session = state.form_fill
         if session is None or session.status != FormPhase.CONFIRMING:
@@ -252,6 +272,11 @@ class FormFillSkill:
             return {"status": "prepared", "reason": CANNOT_APPROVE, **prepared}
         if not approved:
             raise ApprovalRequired(metadata=approval(session).model_dump(mode="json"))
+        key = self._ledger_key(call_id)
+        if key is not None and (made := await _made(*key)) is not None:
+            fs.close(session)
+            state.form_fill = None
+            return made
         args = {WORKFLOW_KEY_PARAM: session.workflow_key, JSON_DATA_PARAM: session.page_inputs}
         try:
             result = await call_tool(CREATE_WORKFLOW_TOOL, args)
@@ -268,11 +293,19 @@ class FormFillSkill:
             return {"status": "failed", "reason": str(exc) or type(exc).__name__}
         fs.close(session)
         state.form_fill = None
-        try:
-            return {"status": "started", "process_id": str(ProcessIdSchema.model_validate(result).id)}
-        except ValidationError:  # core answered, so it started; what it answered goes back as it came
-            logger.error("Form-fill: create_workflow answered without a process id", workflow=session.workflow_key)
-            return {"status": "started", "answer": str(result)}
+        started = _started(result, session.workflow_key)
+        if key is not None:
+            await _record(*key, started)
+        return started
+
+    def _ledger_key(self, call_id: str | None) -> _LedgerKey | None:
+        """Where this start is recorded (the ledger, the conversation, the tool call); None without a ledger."""
+        if self.ledger is None:
+            return None
+        conversation = bound_conversation()
+        if not conversation or not call_id:  # a start the ledger could not find again is not made at all
+            raise StartLedgerError("a start with a ledger needs the conversation and the tool call: nothing is started")
+        return self.ledger, conversation, call_id
 
     def _refused(self, session: FormFillSession, verdict: WorkflowFormPage) -> dict[str, Any]:
         """Core refused the start on a page: that page is current again, with core's verdict on it."""
@@ -282,6 +315,42 @@ class FormFillSkill:
         fs.restarted(session, index, page)
         fs.rejected(session, values, verdict.errors)
         return _rejected(page, verdict.errors, [])
+
+
+async def _made(ledger: StartLedger, conversation: str, call_id: str) -> dict[str, Any] | None:
+    """What the model was told when this call started the workflow already; None when it started none."""
+    record = await ledger.get(conversation, call_id)  # when the ledger cannot tell, this raises: nothing is started
+    if record is None:
+        return None
+    logger.warning(
+        "Form-fill: this approved start was made already; its result is given again and nothing is started",
+        conversation=ledger_digest(conversation),
+        call=ledger_digest(call_id),
+    )
+    return dict(record.result)
+
+
+async def _record(ledger: StartLedger, conversation: str, call_id: str, started: dict[str, Any]) -> None:
+    """Record the start core answered; a failure is logged, never raised (the process exists either way)."""
+    record = StartRecord(process_id=started.get("process_id"), result=started, recorded_at=datetime.now(UTC))
+    try:
+        await ledger.put(conversation, call_id, record)
+    except Exception as exc:  # noqa: BLE001 - core started the process: its result goes back whatever the record did
+        logger.error(
+            "Form-fill: the started workflow could not be recorded; approving this start again would start it twice",
+            conversation=ledger_digest(conversation),
+            call=ledger_digest(call_id),
+            error=type(exc).__name__,
+        )
+
+
+def _started(result: Any, workflow: str) -> dict[str, Any]:
+    """What the model is told of a start core answered: it started, whatever the answer looks like."""
+    try:
+        return {"status": "started", "process_id": str(ProcessIdSchema.model_validate(result).id)}
+    except ValidationError:  # core answered, so it started; what it answered goes back as it came
+        logger.error("Form-fill: create_workflow answered without a process id", workflow=workflow)
+        return {"status": "started", "answer": str(result)}
 
 
 def _rejected(page: WorkflowFormPage, errors: Sequence[FormFieldError], ignored: Sequence[str]) -> dict[str, Any]:

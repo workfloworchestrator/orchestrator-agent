@@ -50,6 +50,7 @@ from sqlalchemy.orm import Session
 from orchestrator_agent.agent import new_deps
 from orchestrator_agent.artifacts import QueryArtifact, RenderedBlock, ToolArtifact
 from orchestrator_agent.form_fill import session as fs
+from orchestrator_agent.form_fill.ledger import bind_conversation
 from orchestrator_agent.form_fill.pages import approval
 from orchestrator_agent.form_fill.start import answer, pending_start
 from orchestrator_agent.mcp_client import bind_outbound_token
@@ -297,6 +298,9 @@ async def run_turn(
     ``scratch`` is the conversation's scratch folder (see :mod:`orchestrator_agent.scratch`; its name is the
     conversation's id): the rows of the final tool round are saved there, and the answer names the files.
 
+    The run is bound to ``thread`` (``form_fill.ledger.bind_conversation``): a start ledger records the run's
+    approved start under it.
+
     ``deadline`` is the longest the run may take, in seconds (None: no limit). A run that reaches it, or
     that ends because the model returned nothing usable, answers with the results it has gathered, marked as
     incomplete; with none to show it raises ``RunIncompleteError``.
@@ -314,7 +318,7 @@ async def run_turn(
     # Multi-turn memory: the caller only needs to send the latest user turn.
     message_history = await off_loop(load_messages, prior_state.message_history if prior_state else [])
 
-    with bind_outbound_token(auth_token):
+    with bind_outbound_token(auth_token), bind_conversation(thread):
         output = await _run_model(agent, user_input, deps, message_history, on_artifact, approval, scratch, deadline)
     return deps.state, output
 

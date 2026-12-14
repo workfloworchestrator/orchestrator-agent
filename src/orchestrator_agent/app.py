@@ -134,10 +134,12 @@ async def build_agent_executor(bootstrap: "Bootstrap") -> AgentExecutor:
     and nothing else runs inside that identity (a task started there would keep it).
     """
     from orchestrator_agent.substrate.identity import person_token
+    from orchestrator_agent.substrate.start_ledger import FileStartLedger
     from orchestrator_agent.substrate.state_store import FileStateBackend
 
     model = agent_settings.create_model()
-    form_fill = build_form_fill_skill()
+    # A turn's memory can be discarded after its start ran: the ledger keeps a replayed approval from starting twice.
+    form_fill = build_form_fill_skill(ledger=FileStartLedger(agent_settings.SUBSTRATE_DATA_DIR))
     agent = build_agent(model, form_fill=form_fill, model_settings=agent_settings.create_model_settings())
     forbid_service_token_for_runs()
     core_toolset = build_core_toolset()

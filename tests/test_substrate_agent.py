@@ -70,6 +70,7 @@ from orchestrator_agent.substrate.controller import ControllerClient
 from orchestrator_agent.substrate.handler import SubstrateRequestHandler
 from orchestrator_agent.substrate.identity import person_token
 from orchestrator_agent.substrate.runtime import SubstrateRuntime
+from orchestrator_agent.substrate.start_ledger import FileStartLedger
 from orchestrator_agent.substrate.state_store import FileStateBackend, FileStatePersistence, conversation_digest
 from orchestrator_agent.substrate.task_store import FAILED_SAVE_KEY, NATIVE_SETTLED_KEY, KAgentTaskStore
 from orchestrator_agent.tool_names import START_WORKFLOW_TOOL
@@ -1199,7 +1200,13 @@ async def test_build_agent_executor_forbids_the_service_token_and_checks_the_con
         record("verify_tool_contract")
 
     monkeypatch.setattr(type(agent_settings), "create_model", lambda self: record("create_model", "test"))
-    monkeypatch.setattr(app_module, "build_form_fill_skill", lambda: record("build_form_fill_skill"))
+    ledgers: list[Any] = []
+
+    def build_form_fill_skill(ledger: Any) -> Any:
+        ledgers.append(ledger)
+        return record("build_form_fill_skill")
+
+    monkeypatch.setattr(app_module, "build_form_fill_skill", build_form_fill_skill)
     monkeypatch.setattr(app_module, "build_agent", lambda *args, **kwargs: record("build_agent", StubAgent()))
     monkeypatch.setattr(app_module, "build_core_toolset", lambda: toolset)
     monkeypatch.setattr(app_module, "verify_tool_contract", verify)
@@ -1218,6 +1225,9 @@ async def test_build_agent_executor_forbids_the_service_token_and_checks_the_con
     assert type(executor._locks) is SingleSessionTurns
     assert executor._commit_before_settle is True
     assert executor._token_reader is person_token
+    # The skill records its starts on the same volume as the memory, so a replayed approval does not start twice.
+    [ledger] = ledgers
+    assert isinstance(ledger, FileStartLedger) and ledger.root == data_dir
 
 
 # --- create_app ------------------------------------------------------------------------------------------------------
