@@ -46,6 +46,7 @@ never test for the type alone.
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import json
 import re
 from collections.abc import AsyncGenerator, Generator
@@ -78,6 +79,8 @@ _outbound_token: contextvars.ContextVar[str | None] = contextvars.ContextVar("wf
 _service_token_forbidden = False
 # Whether the code running now (and the tasks it starts) may use the service token although it is forbidden.
 _service_identity: contextvars.ContextVar[bool] = contextvars.ContextVar("wfo_service_identity", default=False)
+# ``caller_key`` with no person's token bound: not a hex digest, so it never equals a token's key.
+SERVICE_CALLER = "service"
 
 
 class NoPersonTokenError(Exception):
@@ -162,6 +165,19 @@ def bind_outbound_token(token: str | None) -> Generator[None, None, None]:
         yield
     finally:
         _outbound_token.reset(reset_token)
+
+
+def caller_key() -> str:
+    """Who a call to core made now is made as, for a cache of what core shows that caller; never the token itself.
+
+    The SHA-256 of the person's token bound now (:func:`bind_outbound_token`), or ``SERVICE_CALLER`` when none is bound
+    (the service token, or a refusal once it is forbidden). Two tokens never share a key, so what core showed one
+    person is never served to another.
+    """
+    token = _outbound_token.get()
+    return (
+        SERVICE_CALLER if token is None else hashlib.sha256(token.encode("utf-8", errors="surrogatepass")).hexdigest()
+    )
 
 
 # --- The SDK's check of a tool result, off the event loop ---------------------------------------------------------
@@ -515,9 +531,11 @@ async def verify_tool_contract(toolset: MCPToolset[Any]) -> None:
 
 __all__ = [
     "AbstractToolset",
+    "SERVICE_CALLER",
     "NoPersonTokenError",
     "bind_outbound_token",
     "build_core_toolset",
+    "caller_key",
     "forbid_service_token_for_runs",
     "is_no_person_token",
     "run_copy",

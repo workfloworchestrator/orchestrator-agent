@@ -25,6 +25,7 @@ searched field's value that its options tool did not offer.
 from __future__ import annotations
 
 import time
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from dataclasses import field as dc_field
@@ -41,7 +42,7 @@ from pydantic_forms.core import FormFieldError
 from orchestrator_agent.form_fill import session as fs
 from orchestrator_agent.form_fill.model import fields_of, options_of
 from orchestrator_agent.form_fill.pages import CallTool, approval, describe, fillable, obvious, page_of, searched
-from orchestrator_agent.mcp_client import is_no_person_token
+from orchestrator_agent.mcp_client import caller_key, is_no_person_token
 from orchestrator_agent.state import SUBSCRIPTION_ID, FormFillSession, FormPhase, SearchState
 from orchestrator_agent.tool_names import (
     CREATE_WORKFLOW_TOOL,
@@ -56,7 +57,8 @@ logger = structlog.get_logger(__name__)
 # Core's tool results are validated with core's own response models (the agent depends on orchestrator-core),
 # and its tool arguments are built from core's request models — nothing here spells out a field of either.
 _WORKFLOW_LIST: TypeAdapter[list[WorkflowSchema]] = TypeAdapter(list[WorkflowSchema])
-_WORKFLOWS_TTL = 300.0  # seconds the workflow catalogue is cached per skill instance
+_WORKFLOWS_TTL = 300.0  # seconds a caller's workflow catalogue is cached
+_CATALOGUES = 64  # the callers whose catalogue is kept at most (the least recently used goes first)
 
 MAX_FOUND = 50  # options a search answers with; a list that fits comes whole, for the model to pick from
 COMPLETE_NOTE = "Every page is accepted. Call start_workflow now: it asks the person to approve the start."
@@ -65,20 +67,32 @@ CANNOT_APPROVE = "this client cannot approve a start, so nothing was started"
 
 @dataclass
 class FormFillSkill:
-    _catalogue: dict[str, str] | None = dc_field(default=None, init=False, repr=False)
-    _catalogue_at: float = dc_field(default=0.0, init=False, repr=False)
+    # Core's catalogue as each caller was shown it (``mcp_client.caller_key``: a hash, never the token), with when it
+    # was fetched; the least recently used is let go past ``_CATALOGUES``.
+    _catalogues: OrderedDict[str, tuple[float, dict[str, str]]] = dc_field(
+        default_factory=OrderedDict, init=False, repr=False
+    )
 
     # --- core's catalogue ---------------------------------------------------
 
     async def workflows(self, call_tool: CallTool) -> dict[str, str]:
-        """Core's workflows, tasks included, as ``{key: description}``; cached briefly (static per deployment)."""
-        now = time.monotonic()
-        if self._catalogue is not None and now - self._catalogue_at < _WORKFLOWS_TTL:
-            return self._catalogue
+        """Core's workflows, tasks included, as ``{key: description}``, as core shows them to the caller.
+
+        Core authorises per person, so the catalogue is cached per caller (the person whose token is bound, or the
+        service), briefly: one person's catalogue never decides another's key check.
+        """
+        caller, now = caller_key(), time.monotonic()
+        cached = self._catalogues.get(caller)
+        if cached is not None and now - cached[0] < _WORKFLOWS_TTL:
+            self._catalogues.move_to_end(caller)
+            return cached[1]
         listed = _WORKFLOW_LIST.validate_python(await call_tool(LIST_WORKFLOWS_TOOL, {}))
-        self._catalogue = {wf.name: wf.description or wf.name for wf in listed}
-        self._catalogue_at = now
-        return self._catalogue
+        catalogue = {wf.name: wf.description or wf.name for wf in listed}
+        self._catalogues[caller] = (now, catalogue)
+        self._catalogues.move_to_end(caller)
+        if len(self._catalogues) > _CATALOGUES:
+            self._catalogues.popitem(last=False)
+        return catalogue
 
     # --- the page tools ----------------------------------------------------------------------------
 
