@@ -36,15 +36,10 @@ class AgentSettings(BaseSettings):
     )
     WFO_CORE_API_URL: str | None = Field(
         default=None,
-        description="Base URL a form field's relative options source (``optionsSource.url``) is fetched from. "
+        description="Base URL of core's REST API, where a chat's export file is fetched from. "
         "Unset: the origin of WFO_CORE_MCP_URL.",
     )
-    WFO_OPTIONS_HOSTS: list[str] = Field(
-        default_factory=list,
-        description="Hosts besides core's that a form field's absolute options source may be fetched from, "
-        "with the person's token.",
-    )
-    AGENT_MODEL: str = Field(default="openai:gpt-4o", description="LLM model for the agent")
+    AGENT_MODEL: str = Field(default="openai:gpt-6.1-terra", description="LLM model for the agent")
     AGENT_API_BASE: str | None = Field(
         default=None, description="Custom base URL for the LLM provider (OpenAI-compatible or Azure endpoint)"
     )
@@ -53,7 +48,9 @@ class AgentSettings(BaseSettings):
         default=None, description="API version for Azure OpenAI (e.g. 2024-12-01-preview)"
     )
     AGENT_MODEL_SETTINGS: dict[str, Any] = Field(
-        default_factory=dict,
+        # OpenAI's current models reason by default, and Chat Completions then refuses function tools: the default
+        # model runs with reasoning off. Another provider's model ignores the key.
+        default_factory=lambda: {"openai_reasoning_effort": "none"},
         description="Settings passed to every model request, as a JSON object (e.g. "
         '\'{"temperature": 0.2, "thinking": "high", "max_tokens": 4096}\'). Keys are pydantic-ai '
         "model settings: the provider-independent ones (temperature, top_p, max_tokens, thinking, seed, timeout, ...) "
@@ -144,12 +141,15 @@ class AgentSettings(BaseSettings):
     def create_model(self) -> str | Model:
         """Create a pydantic-ai model from settings.
 
-        Returns the plain model string when no custom endpoint/key/version is configured.
-        When AGENT_API_BASE, AGENT_API_KEY, or AGENT_API_VERSION is set, constructs an
-        OpenAIChatModel with the appropriate provider (AzureProvider for ``azure:`` prefixed
-        models, OpenAIProvider otherwise).
+        An ``openai:`` model is always an OpenAIChatModel (Chat Completions), the key from AGENT_API_KEY or the
+        provider's own ``OPENAI_API_KEY``: what a deployment behind an endpoint and the eval run, so the default
+        is what is measured. The plain string would make pydantic-ai take the Responses API instead. Another
+        provider's model is returned as the plain string when no custom endpoint/key/version is configured;
+        when AGENT_API_BASE, AGENT_API_KEY, or AGENT_API_VERSION is set, it is an OpenAIChatModel too, with
+        the appropriate provider (AzureProvider for ``azure:`` prefixed models, OpenAIProvider otherwise).
         """
-        if self.AGENT_API_BASE is None and self.AGENT_API_KEY is None and self.AGENT_API_VERSION is None:
+        custom = (self.AGENT_API_BASE, self.AGENT_API_KEY, self.AGENT_API_VERSION) != (None, None, None)
+        if not custom and not self.AGENT_MODEL.startswith("openai:"):
             return self.AGENT_MODEL
 
         from pydantic_ai.models.openai import OpenAIChatModel

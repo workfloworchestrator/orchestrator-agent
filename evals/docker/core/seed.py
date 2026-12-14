@@ -1,11 +1,10 @@
 """Deterministic demo data for the eval stack."""
 
-from datetime import datetime, timezone
-
-from sqlalchemy import select
+from datetime import UTC, datetime
 
 from orchestrator.core import app_settings
-from orchestrator.core.db import ProductTable, SubscriptionTable, db, init_database
+from orchestrator.core.db import ProductTable, SubscriptionTable, WorkflowTable, db, init_database
+from sqlalchemy import select
 
 CUSTOMER_ID = "e6c5c2ae-1b3a-4f5f-9c1e-000000000001"
 
@@ -23,7 +22,7 @@ SUBSCRIPTIONS = [
         0,
         "active",
         True,
-        datetime(2026, 1, 10, tzinfo=timezone.utc),
+        datetime(2026, 1, 10, tzinfo=UTC),
     ),
     (
         "aa1b2c3d-0000-4000-8000-000000000002",
@@ -31,7 +30,7 @@ SUBSCRIPTIONS = [
         1,
         "active",
         True,
-        datetime(2026, 2, 11, tzinfo=timezone.utc),
+        datetime(2026, 2, 11, tzinfo=UTC),
     ),
     (
         "aa1b2c3d-0000-4000-8000-000000000003",
@@ -39,7 +38,7 @@ SUBSCRIPTIONS = [
         2,
         "active",
         True,
-        datetime(2026, 3, 12, tzinfo=timezone.utc),
+        datetime(2026, 3, 12, tzinfo=UTC),
     ),
     (
         "aa1b2c3d-0000-4000-8000-000000000004",
@@ -47,7 +46,7 @@ SUBSCRIPTIONS = [
         0,
         "terminated",
         True,
-        datetime(2025, 6, 1, tzinfo=timezone.utc),
+        datetime(2025, 6, 1, tzinfo=UTC),
     ),
     (
         "aa1b2c3d-0000-4000-8000-000000000005",
@@ -55,7 +54,7 @@ SUBSCRIPTIONS = [
         1,
         "provisioning",
         False,
-        datetime(2026, 4, 13, tzinfo=timezone.utc),
+        datetime(2026, 4, 13, tzinfo=UTC),
     ),
 ]
 
@@ -80,7 +79,11 @@ def seed() -> None:
         )
         for sid, desc, idx, status, insync, start in SUBSCRIPTIONS
     ]
-    db.session.add_all(products + subscriptions)
+    workflows = [
+        WorkflowTable(name=name, target="CREATE", description=description, is_task=False)
+        for name, description in (("create_node", "Create a network node"), ("create_port", "Create a customer port"))
+    ]
+    db.session.add_all([*products, *subscriptions, *workflows])
     db.session.commit()
     print(f"seed: created {len(products)} products, {len(subscriptions)} subscriptions")
 
