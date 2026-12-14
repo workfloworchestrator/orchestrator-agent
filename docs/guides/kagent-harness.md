@@ -10,7 +10,7 @@ agent's **substrate mode**. To let a kagent agent call the agent as a remote too
     and the source of its own runtime. kagent is alpha, and **nothing here has run on a kagent 1.0 cluster yet**. The
     cluster check (the *gate*) and the acceptance run are still to be done by the owner of the cluster, with
     [the cluster runbook](kagent-harness-cluster-run.md). The work is not done until the acceptance run has passed.
-    Five facts that the cluster has to settle are listed under [What is not known yet](#what-is-not-known-yet).
+    Six facts that the cluster has to settle are listed under [What is not known yet](#what-is-not-known-yet).
 
 ## What it is
 
@@ -86,10 +86,12 @@ PostgreSQL is not used in substrate mode, and an empty value is rejected on impo
 `KAGENT_BOOTSTRAP_JSON`, `KAGENT_IDLE_TIMEOUT` and `KAGENT_DRAIN_TIMEOUT` are set by kagent for each Actor; do not set
 them by hand.
 
-The example sets `OAUTH2_OUTBOUND_ACTIVE=false`. That turns off the client-credentials service token, so no client
-secret is needed. Runs always use the person's token, whatever the flag says. The one call made without a person, the
-check of Core's tool list at startup, then goes out without an `Authorization` header, and startup fails if Core
-rejects a tokenless tool listing; which Core does is unconfirmed. This choice is the owner's to veto.
+The example sets `OAUTH2_OUTBOUND_ACTIVE=false`, which the owner accepted on 2026-12-14. That turns off the
+client-credentials service token, so no client secret is needed. Runs always use the person's token, whatever the
+flag says. The one call made without a person, the check of Core's tool list at startup, then goes out without an
+`Authorization` header. What is still **unconfirmed** is whether Core accepts that tokenless tool listing: if Core
+answers it with 401 or 403, startup fails (the check skips only an unreachable Core). The cluster gate checks it
+(item 6 of [What is not known yet](#what-is-not-known-yet)).
 
 The example Agent has `harnessRef.name: orchestrator-agent` and a minimal `template.inline` with a description only; a
 `modelConfig` is optional for BYO harnesses.
@@ -111,7 +113,9 @@ dials the Actor. Conversations kept here are not visible to the chats API, which
 
 Each conversation is one file, `<SUBSTRATE_DATA_DIR>/orchestrator-agent/conversations/<sha-256 of the conversation key>.json`.
 The key is whatever the standalone A2A adapter would use (the caller's lineage headers, else the A2A context id).
-Kagent's bootstrap bundle is cached under `<SUBSTRATE_DATA_DIR>/kagent/bootstrap/`.
+Each workflow the agent started is recorded in `<SUBSTRATE_DATA_DIR>/orchestrator-agent/started/` (the effect ledger,
+see [Known limitations](#known-limitations)). Kagent's bootstrap bundle is cached under
+`<SUBSTRATE_DATA_DIR>/kagent/bootstrap/`.
 
 - A turn's memory is written before its final event is published and before kagent is told the task has settled, so a
   checkpoint taken at any task boundary contains that turn's memory. A file is replaced atomically, so a snapshot never
@@ -195,17 +199,27 @@ have a form prepared, not started.
   **not yet confirmed on a cluster**. Step 9 of the [acceptance run](kagent-harness-cluster-run.md#b-the-acceptance-run)
   observes only the first case (the SDK's own `failed`); the second cannot be provoked on purpose with the gate, so
   it stays unverified until it is seen, and it is the worse of the two.
-- **A start can run twice after a failed boundary of the approving turn.** The memory may be behind kagent: that is
-  safe for reads, not for the one write to Core. The sequence: the person approves; the turn calls `create_workflow`
-  and Core starts the process; the turn's `completed` boundary `UpdateTask` then fails (or its commit does), so the
-  task store discards the turn's staged memory, in which the form was closed and the start answered. The memory is
-  back at *waiting for approval*: the next send shows the same start again, and approving it starts a second process.
-  The same holds in standalone mode when the turn's database commit fails after the start. It cannot be provoked on
-  purpose on a cluster; see the open decision below.
-- **Open decision: a start that survives a failed boundary.** Making the start run once needs a design decision, and
-  it touches the form-fill skill's start: either record the started process in the memory and commit that part even
-  when the boundary fails, or have the start ask Core for a process it already started for this form before it starts
-  one. Until then the limitation above stands.
+- **An approved start is recorded apart from the memory, so it is not made twice.** The memory may be behind kagent:
+  that is safe for reads, and the one write to Core is protected by an *effect ledger*. The case it covers: the person
+  approves; the turn calls `create_workflow` and Core starts the process; the turn's boundary `UpdateTask` (or its
+  commit) then fails, so the task store discards the turn's memory, in which the form was closed and the start
+  answered. The memory is back at *waiting for approval*, and the next send shows the same start again. Approving it
+  again starts nothing: the moment Core answered the first time, the start was written to
+  `/data/orchestrator-agent/started/<sha256 of the conversation>/<sha256 of the tool call id>.json` (the process id and
+  the result the model was told; no token, no other value), synced, before the start returned, and no rollback touches
+  that file. The approval shown again is for the same tool call, so the start finds the record and gives the model the
+  same result. Its limits:
+  - *A record that cannot be written* after Core started the process is logged as an error (with the hashes only), and
+    the start's result still goes back to the model, because the process exists. For that one start the protection is
+    lost: a failed boundary after it can still lead to a second process.
+  - *A crash between Core's answer and the record* (a few milliseconds) leaves no record, with the same consequence.
+  - *A record that cannot be read* fails the turn (the task is `failed`, nothing is started): whether the start was
+    made is then unknown, and it is not made blindly. The approval is shown again on the next send.
+  - *A restore rewinds the ledger with the memory*, because both are on `/data`; Core is not rewound. Restoring a
+    checkpoint taken before a start and approving it again starts another process. That is inherent to restores.
+  - The ledger grows by one small file per started workflow and is never cleaned up.
+  - Standalone mode has no ledger: there, a database commit that fails after the start can still lead to a second
+    start when the same approval is given again.
 - **Open decision:** whether the runtime should itself save and settle a `failed` task once the agent has stopped, for
   a turn kagent never saw a settled final state for, so that kagent frees the Session at once. It matters most for the
   second case above, where nothing else frees the Session short of a restart. It is left until step 9 of the
@@ -228,7 +242,7 @@ have a form prepared, not started.
 
 ## What is not known yet
 
-These five things decide whether the mode works on a real cluster. The code and manifests do not guess them; each is
+These six things decide whether the mode works on a real cluster. The code and manifests do not guess them; each is
 stated as unconfirmed in the manifests too.
 
 1. **How a BYO Actor gets its credentials.** A Harness `env` takes literal values only, so no API key can be set
@@ -249,10 +263,13 @@ stated as unconfirmed in the manifests too.
    extension on the send that fills the form and on the reply that decides, and the reply to carry the person's
    token. Whether kagent does either for a Session is unconfirmed. Without the extension forms are prepared and never
    started; without the token every approval fails.
+6. **Core's tool listing without a token.** With `OAUTH2_OUTBOUND_ACTIVE=false` (accepted by the owner), the startup
+   check of Core's tool list goes out without an `Authorization` header. Whether Core answers it rather than refusing
+   it is unconfirmed; a 401 or 403 fails startup. Runs are not affected: they always carry the person's token.
 
 ## Status of the cluster work
 
-- The **cluster gate** (a first check with a throwaway app that answers the five questions above) has **not been run**.
+- The **cluster gate** (a first check with a throwaway app that answers the six questions above) has **not been run**.
   The gate app is still in the repository as `src/orchestrator_agent/substrate/gate.py`, and the results document
   `docs/superpowers/specs/2026-12-10-kagent-harness-gate-results.md` is still the empty template.
 - The **acceptance run** has **not been run**.

@@ -76,11 +76,24 @@ approval: `input-required`, with a `tool_approval_request` for a `start_workflow
    that approval to the person. Approve it; then, on another `approve`, reject it with a reason. Each answer arrives as
    a message on the same task, which the gate records (with a `hitl:` line holding the decision's shape) and
    completes. Nothing is started anywhere: the gate has no Core.
+10. Check whether Core accepts a tool listing without a token, as the agent's startup check sends it
+    (`OAUTH2_OUTBOUND_ACTIVE=false`, accepted by the owner). From a shell on the gate's Actor (or a pod with the same
+    egress), open an MCP session at Core's MCP URL with no `Authorization` header:
+
+    ```shell
+    curl -s -o /dev/null -w '%{http_code}\n' -X POST http://<core-host:port>/mcp \
+      -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+      -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"gate","version":"0"}}}'
+    ```
+
+    `200` means Core opens the session for no one; then list the tools the same way (`"method":"tools/list"`, with
+    the `mcp-session-id` header the first answer returned) to be sure. `401` or `403` means the agent's startup would
+    fail. Without a shell, part B's step 1 answers it: the agent either starts or fails at startup.
 
 ### Record the answers
 
 Fill in `docs/superpowers/specs/2026-12-10-kagent-harness-gate-results.md`: the date, the cluster and kagent version,
-the gate image digest and who ran it, then these seven questions. If an answer contradicts the design (no `/data`, no
+the gate image digest and who ran it, then these eight questions. If an answer contradicts the design (no `/data`, no
 carrier for the person's token, the gateway rejects the runtime), stop and revise the design before going on.
 
 | # | Question | Where you see it |
@@ -92,6 +105,7 @@ carrier for the person's token, the gateway rejects the runtime), stop and revis
 | 5 | When the pod is deleted mid-turn: is the turn refused or aborted with the resend message, and does a second SIGTERM end the process under uvicorn? | Step 7 |
 | 6 | Does a concurrent second send get the busy refusal (`session already has active work`)? | Step 6 |
 | 7 | Workflow approval: does kagent activate the HITL extension on the send (`hitl: extension=True` on the `approve` message) and show its `tool_approval_request` to the person? Does the answer come back on the **same task**, with the extension activated again (`extension=True` on the reply's `hitl:` line), the decision under the extension's URI (`metadata={'https://kagent.dev/extensions/hitl/v1': {'approvals': [...], 'type': 'str'}}`), and the person's bearer (its `iss`) on the reply's `headers:` line? | Step 9; the `hitl:` and `headers:` lines of `log.txt` |
+| 8 | Does Core accept a tool listing without a token (the startup check, with `OAUTH2_OUTBOUND_ACTIVE=false`)? | Step 10; or part B's step 1 |
 
 The gate writes the headers and the probe results to `/data/gate/log.txt`, and only the line count comes back in the
 reply, so you need a way to read that file on the Actor (a shell into it, or a mounted snapshot). If your cluster
@@ -123,7 +137,9 @@ image from CI, filled in with what part A found out (credentials, egress, the pe
 Each step names what you should observe. Write down what you saw, including when it differs.
 
 1. **Create a Session** on the Agent. *Observe:* the Session is created and its Actor starts; the agent's log
-   shows `substrate runtime serving` with the bootstrap revision and the gRPC and readiness ports.
+   shows `substrate runtime serving` with the bootstrap revision and the gRPC and readiness ports. The startup check of
+   Core's tool list went out without a token (gate question 8): if Core refused it, the Actor fails to start with the
+   error of that check, and the owner decides how the check gets an identity.
 2. **Send a turn that makes a Core call as that person**, with their token delivered the way part A found out, for
    example *How many active subscriptions are there?* *Observe:* a COMPLETED task with the count. In Core's request log
    (or audit trail) the call carries **that person's identity**, not a service account. Send the same turn with no
@@ -176,9 +192,10 @@ Each step names what you should observe. Write down what you saw, including when
     *Observe:* the task FAILS with `No person's token reached the agent; Core is not called as the service.`, nothing
     reaches Core, and the next send (with the token) shows the same approval again. If kagent does not activate the
     extension on the send or the reply (gate question 7), write down what the agent answered instead (*prepared*, not
-    started). A failed boundary save after an approved start (the guide's known limitation: a second approval of the
-    same start would start a second process) cannot be provoked on purpose on a cluster; if a turn that started a
-    process ever fails to settle, check whether Core shows one process or two, and note it as a finding.
+    started). The effect ledger keeps an approval given again after a failed boundary from starting a second
+    process; that is covered by tests only, because a failed boundary save after an approved start cannot be provoked
+    on purpose on a cluster. If a turn that started a process ever fails to settle, check that Core shows one process
+    and that `/data/orchestrator-agent/started/` holds its record, and note it as a finding.
 
 The acceptance run has **passed** when steps 2, 5 to 8 and 10 give the observations above, and step 9 is recorded. Record the outcome, with the
 date, the kagent version and the image digest, in

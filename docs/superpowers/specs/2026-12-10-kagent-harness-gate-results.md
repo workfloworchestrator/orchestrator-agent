@@ -47,6 +47,12 @@ design (no `/data`, no person-token carrier, the gateway rejects the runtime), s
 
    **Answer:**
 
+8. Does Core accept a tool listing without a token (the agent's startup check, with `OAUTH2_OUTBOUND_ACTIVE=false`,
+   which the owner accepted on 2026-12-14)? `200` from a tokenless MCP `initialize` and `tools/list`, or `401`/`403`
+   (then the agent's startup fails)?
+
+   **Answer:**
+
 ## Decision
 
 **Continue with Task 9 / revise the design:**

@@ -10,6 +10,20 @@
 > approval; the substrate executor reuses it as is, and the invariants below (commit after the boundary
 > `UpdateTask`, before `SettleTask`, for completed and input-required boundaries alike) hold for it.
 
+> **Note (2026-12-14, owner decisions and the effect ledger):** the owner accepted the Harness setting
+> `OAUTH2_OUTBOUND_ACTIVE=false`: the startup check of Core's tool list goes out without an `Authorization` header,
+> and runs always use the person's token. What stays unconfirmed is only whether Core accepts that tokenless tool
+> listing (a 401 or 403 fails startup; `verify_tool_contract` skips only transport errors); the gate checks it
+> (question 8). The double start after a failed boundary (§6) is fixed by an effect ledger (ruling R26): an approved
+> start is recorded on `/data` (`orchestrator-agent/started/<sha256(conversation)>/<sha256(tool call id)>.json`,
+> written atomically before the start returns, outside the staged memory), and the same tool call approved again gets
+> the recorded result without a second `create_workflow`. Rejected: checking Core before starting (`create_workflow`
+> has no idempotency key, so there is nothing reliable to look up) and committing the memory although the boundary
+> failed (memory would then be ahead of kagent's task for everything else). Limits: a record that fails to be written
+> after the start is logged and loses the protection for that start; a crash between Core's answer and the record
+> leaves the same tiny window; a record that cannot be read fails the turn; a restore rewinds the ledger with the
+> memory while Core is not rewound; one small file per started workflow, never cleaned up.
+
 ## Intent
 
 kagent 1.0 runs agents as **Sessions**: each Session is one **Actor** on a **WorkerPool** (Substrate), with a durable
@@ -227,12 +241,13 @@ validated as `session-<uuid>`.
   (`snapshot_data`), so `read_state`'s tolerance for older shapes is reused.
 - **Ordering:** the state is written before the final event is published and before `SettleTask`, so a checkpoint
   taken at any boundary contains the turn's memory.
-- **Memory behind kagent is safe for reads, not for the one Core write** *(added 2026-12-14, after review)*: a turn
-  whose boundary does not settle keeps no memory, also when it already called Core. A failed boundary after an
-  approved start (`create_workflow` ran, then the `completed` `UpdateTask` or the commit failed) leaves the memory at
-  "waiting for approval", and approving the start shown again can lead to a second start. Open decision, recorded in
-  the guide's known limitations: record the started process and commit it even when the boundary fails, or have the
-  start check Core for a process it already started.
+- **Memory behind kagent is safe for reads; the one Core write is protected by the effect ledger so a replayed
+  approval does not start twice** *(added 2026-12-14, after review; fixed the same day)*: a turn whose boundary does
+  not settle keeps no memory, also when it already called Core. A failed boundary after an approved start
+  (`create_workflow` ran, then the boundary `UpdateTask` or the commit failed) leaves the memory at "waiting for
+  approval", and the same start is shown again. The start was recorded on `/data` when Core answered it, apart from
+  the memory, so approving it again returns the recorded result and starts nothing (see the note at the top for the
+  ledger, the rejected alternatives and its limits).
 - With one active turn per Session the merge step (`merge_turn`) is a no-op in this mode.
 - Everything Postgres was used for besides conversation memory (read from `run_turn`'s use of `db.session`) is decided
   by the builder. **Preferred:** if nothing else needs it, `DATABASE_URI` is not required in substrate mode, which
@@ -355,6 +370,9 @@ and lifecycle, then the artefact and docs.
 - *(added 2026-12-14)* Whether kagent activates its HITL extension on a Session's sends (the one that fills a form and
   the reply that approves its start) and whether that reply carries the person's token: without them a workflow is
   never started (gate question 7, acceptance step 10).
+- *(added 2026-12-14)* Whether Core accepts the startup check's tool listing without a token
+  (`OAUTH2_OUTBOUND_ACTIVE=false`, accepted by the owner): a 401 or 403 fails startup (gate question 8, acceptance
+  step 1).
 
 ## Risks
 

@@ -30,6 +30,9 @@
 #     extension (https://kagent.dev/extensions/hitl/v1) on the send that fills the form and on the reply that
 #     approves it, and that reply to carry the person's token. Whether kagent does either for a Session is
 #     unconfirmed: without the extension a form is prepared, never started; without the token every approval fails.
+#  6. Core's tool listing without a token. With OAUTH2_OUTBOUND_ACTIVE=false (below), the startup check of Core's
+#     tool list carries no Authorization header. Whether Core answers it rather than refusing it is unconfirmed;
+#     a refusal (401 or 403) fails startup.
 apiVersion: api.kagent.dev/v1alpha3
 kind: Harness
 metadata:
@@ -65,10 +68,11 @@ spec:
     #   value: '{"openai_reasoning_effort": "none", "temperature": 0.2}'
     # - name: AGENT_DOMAIN_CONTEXT
     #   value: Circuit codes look like IS#### and map to the imsCircuitId field.
-    # Turns off the client-credentials service token, so no client secret is needed. Runs always use the person's
-    # token, whatever this says. The one call made without a person, the startup check of Core's tool list, then goes
-    # out without an Authorization header; startup fails if Core rejects a tokenless tool listing (unconfirmed which
-    # it does). This choice is the owner's to veto.
+    # Turns off the client-credentials service token, so no client secret is needed. Accepted by the owner on
+    # 2026-12-14. Runs always use the person's token, whatever this says. The one call made without a person, the
+    # startup check of Core's tool list, then goes out without an Authorization header. Whether Core accepts such a
+    # tokenless tool listing is unconfirmed (item 6 above): if Core answers it with 401 or 403, startup fails (only an
+    # unreachable Core is skipped).
     - name: OAUTH2_OUTBOUND_ACTIVE
       value: "false"
     # SUBSTRATE_DATA_DIR defaults to /data. Set it only when the persistent volume is mounted elsewhere.
