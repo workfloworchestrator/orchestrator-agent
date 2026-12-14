@@ -33,9 +33,10 @@ from orchestrator_agent.persistence import (  # noqa: E402
     PostgresStatePersistence,
     StateBackend,
     StatePersistence,
+    read_state,
     snapshot_data,
 )
-from orchestrator_agent.state import SearchState  # noqa: E402
+from orchestrator_agent.state import FormPhase, SearchState  # noqa: E402
 from orchestrator_agent.substrate.state_store import FileStateBackend, FileStatePersistence  # noqa: E402
 
 CONVERSATION = "2d2900fa-e77a-428c-a385-7f46cf16a457"
@@ -118,6 +119,67 @@ class TestRoundTrip:
         assert thread is not None
         assert (thread.state.owner, thread.state.query) == ("alice", None)
         assert _files(tmp_path) == [_file(tmp_path).name]  # readable once the cache is let go: not quarantined
+
+
+# A waiting form as the code before workflow approval became the framework's tool approval wrote it: fields that are
+# gone since (``values``, ``resolved``, ``pending``, ...) and a status of its own (``opening``).
+_OLDER_FORM_FILL: dict[str, Any] = {
+    "workflow_key": "create_port",
+    "values": {"port_mode": "tagged"},
+    "pages": [],
+    "page_inputs": [{"port_mode": "tagged"}],
+    "resolved": {"customer": {"value": "c-1", "label": "SURF"}},
+    "waiting": [],
+    "consents": {},
+    "asked": [],
+    "interpreted": {},
+    "pending": {"ask": [{"name": "port_mode"}]},
+    "unseen": True,
+}
+
+
+class TestAnOlderFormFillShape:
+    """A conversation file written before the form-fill rework loads, or is moved aside, as ``read_state`` decides."""
+
+    @pytest.mark.parametrize(
+        ("status", "loads"),
+        [
+            pytest.param("gathering", True, id="gathering-loads-without-the-fields-that-are-gone"),
+            pytest.param("confirming", True, id="confirming-loads-without-the-fields-that-are-gone"),
+            pytest.param("done", True, id="done-loads"),
+            pytest.param("opening", False, id="opening-no-longer-exists-and-is-moved-aside"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_it_loads_or_is_quarantined_exactly_when_read_state_would_drop_it(
+        self, tmp_path: Path, status: str, loads: bool
+    ) -> None:
+        state = snapshot_data(SearchState(owner="alice"), 2)["state"] | {
+            "form_fill": _OLDER_FORM_FILL | {"status": status}
+        }
+        _folder(tmp_path).mkdir(parents=True)
+        _file(tmp_path).write_bytes(_document(state=state, sequence=2))
+
+        with capture_logs() as logs:
+            thread = await _persistence(tmp_path).load_thread()
+
+        assert (read_state({"state": state}, "t") is not None) is loads  # the standalone reading agrees
+        if loads:
+            assert thread is not None and thread.state.form_fill is not None
+            form = thread.state.form_fill
+            assert (form.workflow_key, form.status, form.page_inputs) == (
+                "create_port",
+                FormPhase(status),
+                [{"port_mode": "tagged"}],
+            )
+            assert thread.state.owner == "alice"
+            assert _files(tmp_path) == [_file(tmp_path).name]
+        else:
+            assert thread is None
+            assert _files(tmp_path) == [f"{_file(tmp_path).name}.corrupt-1"]
+            (error,) = (entry for entry in logs if entry["log_level"] == "error")
+            assert error["reason"] == "the state no longer validates (form_fill: enum)"
+            assert "tagged" not in str(logs) and "SURF" not in str(logs)  # never the content
 
 
 class TestAtomicity:
