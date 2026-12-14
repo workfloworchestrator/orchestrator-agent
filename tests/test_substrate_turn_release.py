@@ -24,7 +24,7 @@ from uuid import uuid4
 import grpc
 import pytest
 from a2a.server.agent_execution import AgentExecutor, RequestContext
-from a2a.server.agent_execution.active_task import EventConsumer
+from a2a.server.agent_execution.active_task import ActiveTask, EventConsumer
 from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueue
 from a2a.server.tasks.task_manager import TaskManager
@@ -660,6 +660,67 @@ async def test_a_turn_let_go_while_its_boundary_waits_admits_the_next_send_at_on
     assert admitted_on_release == [True]
     await the_session_is_free(serve, store)
     assert memory.hooks == ["discard"] and memory.staged() == []
+
+
+# --- (L2) a resent follow-up queued behind its twin whose client left ---------------------------------------------------
+
+
+async def test_a_resent_follow_up_queued_behind_its_twin_whose_client_left_does_not_deadlock(
+    serve: Callable[[AgentExecutor], SubstrateRequestHandler],
+    store: KAgentTaskStore,
+    fake: FakeTaskStoreService,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def script(context: RequestContext, events: EventQueue) -> None:
+        state = a2a_pb2.TASK_STATE_INPUT_REQUIRED if context.current_task is None else COMPLETED
+        await events.enqueue_event(status(context, state))
+
+    executor = ScriptedExecutor(script)
+    handler = serve(executor)
+    paused = await within(send_unary(handler, send_request("question")))
+    assert paused.status.state == a2a_pb2.TASK_STATE_INPUT_REQUIRED
+    await within(store.idle.wait_inactive())
+
+    # Hold the producer's read of the follow-up: the read after the one its setup makes.
+    reads: list[Any] = []
+    producer_reading = asyncio.Event()
+
+    def the_producers_read(request: Any) -> bool:
+        reads.append(request)
+        if len(reads) == 2:
+            producer_reading.set()
+        return len(reads) == 2
+
+    queued: list[Any] = []
+    resend_queued = asyncio.Event()
+    enqueue_request = ActiveTask.enqueue_request
+
+    async def recorded(self: ActiveTask, request_context: RequestContext) -> Any:
+        request_id = await enqueue_request(self, request_context)
+        queued.append(request_context)
+        if len(queued) == 2:
+            resend_queued.set()
+        return request_id
+
+    monkeypatch.setattr(ActiveTask, "enqueue_request", recorded)
+    read = fake.hold("GetTask", the_producers_read)
+    stream = handler.on_message_send_stream(send_request("answer", task_id=paused.id), ServerCallContext())
+    first_event = asyncio.create_task(anext(stream))
+    await within(producer_reading.wait())
+    # The stream's client leaves before the run claimed its turn; the SDK still runs the follow-up it queued.
+    first_event.cancel()
+    with suppress(asyncio.CancelledError, StopAsyncIteration):
+        await first_event
+    # Its client sends the follow-up again: the session looks free, so it is admitted, and queued behind the first.
+    resent = asyncio.create_task(send_unary(handler, send_request("answer again", task_id=paused.id)))
+    await within(resend_queued.wait())
+    read.set()
+
+    answered = (await ended(resent)).result()
+
+    assert answered.status.state == COMPLETED
+    assert fake.tasks[paused.id][0].status.state == COMPLETED
+    await the_session_is_free(serve, store)
 
 
 # --- (L3) a drain that aborts finishes, whatever still holds the session -----------------------------------------------

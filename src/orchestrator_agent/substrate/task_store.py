@@ -206,8 +206,9 @@ class TurnReservation:
     A release is idempotent and acts only while this reservation is the one held, so a late release never frees the
     next turn's; whatever releases a turn before the store took its boundary drops the turn's commit first, so a late
     settle of that turn commits nothing. A run whose reservation a backstop released before the run began takes it
-    again before running (:meth:`KAgentTaskStore.claim`). While held it counts as admitted work for the idle monitor,
-    so a drain waits for the turn's settlement too.
+    again before running (:meth:`KAgentTaskStore.claim`): it waits for the turn that holds the session, unless that turn
+    is an unclaimed one of the same task, which the SDK queued behind this run and which waits for it instead. While
+    held it counts as admitted work for the idle monitor, so a drain waits for the turn's settlement too.
     """
 
     def __init__(self, store: KAgentTaskStore, task_id: str | None) -> None:
@@ -336,15 +337,22 @@ class KAgentTaskStore(TaskStore):
         """The executor starts ``reservation``'s turn of ``task_id``: hold it, taking it again if a backstop let it go.
 
         A backstop releases a reservation whose request ended before its run began; should the SDK still run that
-        request, the run waits here until the session is free again, so it never overlaps another turn.
+        request, the run waits here until the session is free again, so it never overlaps another turn. It does not wait
+        for an unclaimed turn of the same task: the SDK runs one request of a task at a time, so that turn's run is
+        queued behind this one and would wait for it in turn. This run takes the session over; the other claims it
+        again when its own run begins.
         """
         reservation.task_id = task_id
         reservation.claimed = True
         while not reservation.held:
-            if self._reservation is None:
-                self._hold(reservation)
-            else:
-                await self._reservation_free.wait()
+            match self._reservation:
+                case None:
+                    self._hold(reservation)
+                case held if held.task_id == task_id and not held.claimed:
+                    self._release(held)
+                    self._hold(reservation)
+                case _:
+                    await self._reservation_free.wait()
 
     def reservation_for(self, task_id: str) -> TurnReservation | None:
         """The held reservation, when it is the turn of ``task_id``."""
