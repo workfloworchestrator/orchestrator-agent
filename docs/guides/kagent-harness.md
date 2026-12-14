@@ -145,7 +145,13 @@ does not. The one call made without a person is the check of Core's tool list at
   settled it, after its memory was written; a send in that time, including one arriving at the same instant as the
   turn's own, is refused with `session already has active work`. Nothing is stored for the refused send, so the
   gateway may retry it. This replaces the standalone rules that a newer request supersedes an older one and that
-  parallel requests of one conversation merge their memory.
+  parallel requests of one conversation merge their memory. However a turn ends, the Session is free again within a
+  bounded time, without a restart: a turn whose final state the A2A SDK drops (its event processing failed under
+  the turn) is let go as soon as the SDK closes its event stream, or after 30 s without a call to kagent at the
+  latest, and its memory is not written.
+- **A turn the A2A SDK fails under the agent** (for instance on an event the SDK refuses) ends as the SDK's
+  `failed` task, and its memory is not written. When the SDK fails it while the agent is still running, kagent keeps
+  that `failed` task saved but not settled.
 - **A failed `SettleTask` after the memory was written** fails the call with the RPC's error while kagent keeps the
   turn's final state saved but not settled; the memory on `/data` already holds that turn. The Session is free for the
   next send.
@@ -153,8 +159,8 @@ does not. The one call made without a person is the check of Core's tool list at
 - **Shutdown drains.** After SIGTERM the agent refuses new sends (`KAGENT_RUNTIME_DRAINING`), lets the running turn
   finish, and after `KAGENT_DRAIN_TIMEOUT` (kagent's default is 1200 s) aborts it with a failed task that says
   *The agent's worker shut down before this turn finished. Send the message again.* It then asks kagent to suspend the
-  Session. A second SIGTERM stops it at once. That a second SIGTERM ends the process under uvicorn is checked at the
-  cluster gate.
+  Session, once that failure is settled or 30 s after the abort at the latest. A second SIGTERM stops it at once.
+  That a second SIGTERM ends the process under uvicorn is checked at the cluster gate.
 - **The agent's own task deadline** (`A2A_TASK_DEADLINE_SECONDS`, 540 s) still applies, and ends a turn before the
   default drain timeout.
 - **The contract is alpha.** The vendored kagent protos record the kagent commit they came from; a newer kagent can

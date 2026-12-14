@@ -1,0 +1,733 @@
+"""The session's turn reservation is let go however a turn ends: no turn may wedge the Session.
+
+A held reservation refuses every send (``session already has active work``), so one that nothing releases wedges the
+Session until its pod restarts, and keeps a drain from finishing. Each test ends a turn one way, through the real
+``SubstrateRequestHandler``, ``SettledExecutor`` and ``KAgentTaskStore`` over
+:class:`tests.substrate_fakes.FakeTaskStoreService`, and checks the property: once the turn has ended, the runtime goes
+inactive, a new send is admitted and completes, and nothing of a turn the store did not settle is committed to memory.
+"""
+
+from __future__ import annotations
+
+import os
+
+os.environ.setdefault("DATABASE_URI", "postgresql://test:test@localhost:5432/test")
+
+import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import suppress
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import grpc
+import pytest
+from a2a.server.agent_execution import AgentExecutor, RequestContext
+from a2a.server.agent_execution.active_task import EventConsumer
+from a2a.server.context import ServerCallContext
+from a2a.server.events import EventQueue
+from a2a.server.tasks.task_manager import TaskManager
+from a2a.types import a2a_pb2
+from a2a.utils.errors import InternalError, UnsupportedOperationError
+
+from orchestrator_agent.state import SearchState
+from orchestrator_agent.substrate.controller import ControllerClient
+from orchestrator_agent.substrate.handler import SubstrateRequestHandler
+from orchestrator_agent.substrate.state_store import FileStatePersistence, conversation_digest
+from orchestrator_agent.substrate.task_store import (
+    BEFORE_SETTLE_KEY,
+    BOUNDARY_STATES,
+    NATIVE_SETTLED_KEY,
+    ON_UNSETTLED_KEY,
+    PRODUCER_KEY,
+    PUBLISHED_KEY,
+    KAgentTaskStore,
+    TurnReservation,
+)
+from tests.substrate_fakes import (
+    TIMEOUT,
+    FakeTaskStoreService,
+    ScriptedExecutor,
+    fake_controller,
+    send_request,
+    status,
+    within,
+    yield_to_the_loop,
+)
+
+SESSION_ID = str(uuid4())
+CARD = a2a_pb2.AgentCard(
+    name="test-agent",
+    description="A scripted agent.",
+    version="1.0.0",
+    capabilities=a2a_pb2.AgentCapabilities(streaming=True),
+)
+CONVERSATION = "chat-1"
+# The handoff grace of the tests that do not wait for it: far longer than any test, so it never decides one.
+LONG_GRACE = 3600.0
+
+COMPLETED, WORKING, FAILED = a2a_pb2.TASK_STATE_COMPLETED, a2a_pb2.TASK_STATE_WORKING, a2a_pb2.TASK_STATE_FAILED
+
+Script = Callable[[RequestContext, EventQueue], Awaitable[None]]
+
+
+@pytest.fixture
+def identity(tmp_path: Path) -> Path:
+    path = tmp_path / "name"
+    path.write_text(f"session-{SESSION_ID}\n")
+    return path
+
+
+@pytest.fixture
+async def controller() -> AsyncIterator[tuple[ControllerClient, FakeTaskStoreService]]:
+    async with fake_controller() as pair:
+        yield pair
+
+
+@pytest.fixture
+def fake(controller: tuple[ControllerClient, FakeTaskStoreService]) -> FakeTaskStoreService:
+    return controller[1]
+
+
+@pytest.fixture
+def store(controller: tuple[ControllerClient, FakeTaskStoreService], identity: Path) -> KAgentTaskStore:
+    return KAgentTaskStore(controller[0], identity, handoff_grace=LONG_GRACE, abort_grace=0)
+
+
+@pytest.fixture
+async def serve(store: KAgentTaskStore) -> AsyncIterator[Callable[[AgentExecutor], SubstrateRequestHandler]]:
+    """Build handlers over ``store``; each is closed, with its background tasks, before the controller stops."""
+    handlers: list[SubstrateRequestHandler] = []
+
+    def build(executor: AgentExecutor) -> SubstrateRequestHandler:
+        handler = SubstrateRequestHandler(agent_executor=executor, task_store=store, agent_card=CARD)
+        handlers.append(handler)
+        return handler
+
+    yield build
+    await within(asyncio.gather(*(handler.aclose() for handler in handlers)))
+    await within(store.idle.aclose())
+
+
+async def send_unary(handler: SubstrateRequestHandler, request: a2a_pb2.SendMessageRequest) -> Any:
+    return await handler.on_message_send(request, ServerCallContext())
+
+
+async def completes(context: RequestContext, events: EventQueue) -> None:
+    await events.enqueue_event(status(context, COMPLETED))
+
+
+async def the_session_is_free(
+    serve: Callable[[AgentExecutor], SubstrateRequestHandler], store: KAgentTaskStore
+) -> None:
+    """The property: the runtime is inactive, and a new send is admitted, runs and completes."""
+    await within(store.idle.wait_inactive())
+    result = await outcome_of(send_unary(serve(ScriptedExecutor(completes)), send_request("next")))
+    assert isinstance(result, a2a_pb2.Task) and result.status.state == COMPLETED, result
+    await within(store.idle.wait_inactive())
+
+
+# --- memory: a real file turn, committed or discarded by the store's hooks --------------------------------------------
+
+
+@dataclass
+class Memory:
+    """A conversation's memory on disk, and the hooks of the turn a test's run stages in it."""
+
+    root: Path
+    hooks: list[str] = field(default_factory=list)
+    fail_commit: bool = False
+
+    @property
+    def state_file(self) -> Path:
+        return self.root / "orchestrator-agent" / "conversations" / f"{conversation_digest(CONVERSATION)}.json"
+
+    def committed(self) -> bytes:
+        return self.state_file.read_bytes()
+
+    def staged(self) -> list[Path]:
+        return sorted(self.state_file.parent.glob("*.staged-*"))
+
+    async def commit_a_first_turn(self) -> None:
+        persistence = FileStatePersistence(self.root, CONVERSATION, uuid4())
+        await persistence.save_turn(SearchState(user_input="first"), None)
+        await persistence.commit()
+
+    async def stage(self, context: RequestContext) -> None:
+        """Stage a turn as the agent's executor does, leaving the store its commit and discard hooks."""
+        persistence = FileStatePersistence(self.root, CONVERSATION, uuid4())
+        await persistence.save_turn(SearchState(user_input=context.get_user_input()), None)
+
+        async def commit() -> None:
+            self.hooks.append("commit")
+            if self.fail_commit:
+                raise OSError("the volume is gone")
+            await persistence.commit()
+
+        async def discard() -> None:
+            self.hooks.append("discard")
+            await persistence.rollback()
+
+        context.call_context.state.update({BEFORE_SETTLE_KEY: commit, ON_UNSETTLED_KEY: discard})
+
+
+@pytest.fixture
+async def memory(tmp_path: Path) -> Memory:
+    (tmp_path / "data").mkdir()
+    memory = Memory(tmp_path / "data")
+    await memory.commit_a_first_turn()
+    return memory
+
+
+# --- every way a turn can end ------------------------------------------------------------------------------------------
+
+
+@dataclass
+class Turn:
+    """What a way of ending a turn gets to work with."""
+
+    serve: Callable[[AgentExecutor], SubstrateRequestHandler]
+    store: KAgentTaskStore
+    fake: FakeTaskStoreService
+    memory: Memory
+    monkeypatch: pytest.MonkeyPatch
+
+
+async def ended(sending: Awaitable[Any]) -> asyncio.Future[Any]:
+    """The send, once it has ended; fails the test when it has not within the bound.
+
+    Not :func:`within`: the SDK's subscription swallows the cancellation a timeout sends, so a send that never ends would
+    return whatever the task holds by then instead of failing.
+    """
+    future = asyncio.ensure_future(sending)
+    done, _ = await asyncio.wait({future}, timeout=TIMEOUT)
+    assert done, "the send did not end"
+    return future
+
+
+async def outcome_of(sending: Awaitable[Any]) -> Any:
+    """The send's result, or the error it raised: each way of ending reaches its caller its own way."""
+    future = await ended(sending)
+    return future.exception() or future.result()
+
+
+def staging(memory: Memory, then: Script) -> Script:
+    async def script(context: RequestContext, events: EventQueue) -> None:
+        await memory.stage(context)
+        await then(context, events)
+
+    return script
+
+
+async def run_a_turn(turn: Turn, then: Script) -> Any:
+    executor = ScriptedExecutor(staging(turn.memory, then))
+    outcome = await outcome_of(send_unary(turn.serve(executor), send_request("second")))
+    await within(executor.stopped.wait())
+    return outcome
+
+
+async def settles(turn: Turn) -> bool:
+    await run_a_turn(turn, completes)
+    return True
+
+
+async def pauses_for_input(turn: Turn) -> bool:
+    async def asks(context: RequestContext, events: EventQueue) -> None:
+        await events.enqueue_event(status(context, a2a_pb2.TASK_STATE_INPUT_REQUIRED))
+
+    await run_a_turn(turn, asks)
+    return True
+
+
+async def raises(turn: Turn) -> bool:
+    async def broken(context: RequestContext, events: EventQueue) -> None:
+        raise RuntimeError("the agent broke")
+
+    await run_a_turn(turn, broken)
+    # The SDK saves a FAILED of its own, which settles: it must commit nothing of the run.
+    await within(turn.fake.wait_for_call(lambda call: call[0] == "SettleTask"))
+    return False
+
+
+async def returns_without_a_boundary(turn: Turn) -> bool:
+    async def silent(context: RequestContext, events: EventQueue) -> None:
+        await events.enqueue_event(status(context, WORKING))
+
+    await run_a_turn(turn, silent)
+    return False
+
+
+async def its_boundary_save_fails(turn: Turn) -> bool:
+    turn.fake.fail("UpdateTask", grpc.StatusCode.INTERNAL)
+    await run_a_turn(turn, completes)
+    return False
+
+
+async def its_boundary_fails_before_its_rpc(turn: Turn) -> bool:
+    real = turn.store._save_request
+    failed: list[bool] = []
+
+    async def failing(task: a2a_pb2.Task, context: ServerCallContext) -> Any:
+        if task.status.state in BOUNDARY_STATES and not failed:
+            failed.append(True)
+            raise InternalError("the identity could not be read")
+        return await real(task, context)
+
+    turn.monkeypatch.setattr(turn.store, "_save_request", failing)
+    await run_a_turn(turn, completes)
+    return False
+
+
+async def its_commit_fails(turn: Turn) -> bool:
+    turn.memory.fail_commit = True
+    await run_a_turn(turn, completes)
+    return False
+
+
+async def its_settle_fails_after_the_commit(turn: Turn) -> bool:
+    turn.fake.fail("SettleTask", grpc.StatusCode.INTERNAL)
+    await run_a_turn(turn, completes)
+    return True  # the known gap: memory is ahead of a task kagent has not settled
+
+
+async def it_is_cancelled(turn: Turn) -> bool:
+    async def runs_until_cancelled(context: RequestContext, events: EventQueue) -> None:
+        await events.enqueue_event(status(context, WORKING))
+        await asyncio.Event().wait()
+
+    executor = ScriptedExecutor(staging(turn.memory, runs_until_cancelled))
+    handler = turn.serve(executor)
+    sending = asyncio.create_task(send_unary(handler, send_request("second")))
+    await within(executor.started.wait())
+    await within(turn.fake.wait_for_call(lambda call: call[0] == "UpdateTask"))
+    cancelled = await within(
+        handler.on_cancel_task(a2a_pb2.CancelTaskRequest(id=executor.task_id), ServerCallContext())
+    )
+    assert cancelled.status.state == a2a_pb2.TASK_STATE_CANCELED
+    await outcome_of(sending)
+    await within(executor.stopped.wait())
+    return False
+
+
+async def its_client_left_before_the_run_began(turn: Turn) -> bool:
+    reads: list[Any] = []
+    producer_reading = asyncio.Event()
+
+    def the_producers_read(request: Any) -> bool:
+        reads.append(request)
+        if len(reads) == 2:  # ActiveTask.start reads first, then the producer, just before it executes
+            producer_reading.set()
+        return len(reads) == 2
+
+    read = turn.fake.hold("GetTask", the_producers_read)
+    executor = ScriptedExecutor(staging(turn.memory, completes))
+    stream = turn.serve(executor).on_message_send_stream(send_request("second"), ServerCallContext())
+    first_event = asyncio.create_task(anext(stream))
+    await within(producer_reading.wait())
+    first_event.cancel()
+    with suppress(asyncio.CancelledError, StopAsyncIteration):
+        await first_event
+    read.set()
+    await within(turn.fake.wait_for_call(lambda call: call[0] == "SettleTask"))
+    await within(executor.stopped.wait())
+    return True
+
+
+async def message_in_task_mode(context: RequestContext, events: EventQueue) -> None:
+    """An agent bug the SDK refuses: its consumer raises, writes FAILED and closes the run's event queue."""
+    await events.enqueue_event(
+        a2a_pb2.Message(message_id=str(uuid4()), role=a2a_pb2.ROLE_AGENT, parts=[a2a_pb2.Part(text="oops")])
+    )
+
+
+async def the_sdk_consumer_died_before_the_boundary_was_published(turn: Turn) -> bool:
+    """(L1) The run goes on after the SDK's consumer died, and publishes its boundary into the closed queue."""
+    release = asyncio.Event()
+
+    async def script(context: RequestContext, events: EventQueue) -> None:
+        await events.enqueue_event(status(context, WORKING))
+        await message_in_task_mode(context, events)
+        await release.wait()
+        await events.enqueue_event(status(context, COMPLETED))
+
+    executor = ScriptedExecutor(staging(turn.memory, script))
+    sending = asyncio.create_task(send_unary(turn.serve(executor), send_request("second")))
+    # The SDK's consumer died: its error reached the caller, and it closes the queue right after.
+    assert isinstance(await outcome_of(sending), Exception)
+    await yield_to_the_loop()
+    release.set()
+    await within(executor.stopped.wait())
+    return False
+
+
+async def the_sdk_consumer_died_with_the_boundary_queued(turn: Turn) -> bool:
+    """(L1) The boundary was published into the open queue; the consumer dies on an event before it, and drops it."""
+    working = turn.fake.hold("UpdateTask", lambda request: request.task.status.state == WORKING)
+
+    async def script(context: RequestContext, events: EventQueue) -> None:
+        await events.enqueue_event(status(context, WORKING))
+        await message_in_task_mode(context, events)
+        await events.enqueue_event(status(context, COMPLETED))
+
+    executor = ScriptedExecutor(staging(turn.memory, script))
+    sending = asyncio.create_task(send_unary(turn.serve(executor), send_request("second")))
+    await within(executor.stopped.wait())
+    await within(turn.fake.wait_for_call(lambda call: call[0] == "UpdateTask"))
+    await yield_to_the_loop()  # the run's boundary is published, behind the WORKING save the consumer is making
+    working.set()
+    assert isinstance(await outcome_of(sending), Exception)
+    return False
+
+
+async def the_sdk_failed_the_task_while_the_run_ended(turn: Turn) -> bool:
+    """(L1) The SDK's FAILED save, begun under the running run, lands after the run stopped: it settles nothing."""
+    release = asyncio.Event()
+    failed = turn.fake.hold("UpdateTask", lambda request: request.task.status.state == FAILED)
+
+    async def script(context: RequestContext, events: EventQueue) -> None:
+        await events.enqueue_event(status(context, WORKING))
+        await message_in_task_mode(context, events)
+        await release.wait()
+        await events.enqueue_event(status(context, COMPLETED))
+
+    executor = ScriptedExecutor(staging(turn.memory, script))
+    sending = asyncio.create_task(send_unary(turn.serve(executor), send_request("second")))
+    await within(turn.fake.wait_for_call(lambda call: call[0] == "UpdateTask" and len(call) > 2 and call[2] == 2))
+    release.set()
+    await within(executor.stopped.wait())
+    await yield_to_the_loop()  # the run's boundary is published while the SDK's FAILED save is in flight
+    failed.set()
+    assert isinstance(await outcome_of(sending), Exception)
+    assert "SettleTask" not in [call[0] for call in turn.fake.calls]
+    return False
+
+
+async def it_is_cancelled_while_its_boundary_waits_for_the_store(turn: Turn) -> bool:
+    """The executor's task is cancelled after it published its boundary, before the SDK handed it to the store."""
+    working = turn.fake.hold("UpdateTask", lambda request: request.task.status.state == WORKING)
+
+    async def script(context: RequestContext, events: EventQueue) -> None:
+        await events.enqueue_event(status(context, WORKING))
+        await events.enqueue_event(status(context, COMPLETED))
+
+    executor = ScriptedExecutor(staging(turn.memory, script))
+    sending = asyncio.create_task(send_unary(turn.serve(executor), send_request("second")))
+    await within(executor.stopped.wait())
+    await within(turn.fake.wait_for_call(lambda call: call[0] == "UpdateTask"))
+    await yield_to_the_loop()  # the boundary is published, and waits behind the WORKING save
+    executor.contexts[0].call_context.state[PRODUCER_KEY].cancel()
+    await yield_to_the_loop()
+    working.set()
+    # The SDK settles the boundary later; the turn's commit was dropped when the session was let go, so none is made.
+    await outcome_of(sending)
+    await within(turn.fake.wait_for_call(lambda call: call[0] == "SettleTask"))
+    return False
+
+
+async def the_sdk_consumer_died_before_the_first_save(turn: Turn) -> bool:
+    """The consumer dies on the turn's first event, so the first save the run waits for never comes."""
+
+    async def broken(self: EventConsumer, event: a2a_pb2.Task) -> None:
+        raise RuntimeError("the SDK's consumer broke")
+
+    turn.monkeypatch.setattr(EventConsumer, "_handle_initial_task", broken)
+    executor = ScriptedExecutor(staging(turn.memory, completes))
+    assert isinstance(await outcome_of(send_unary(turn.serve(executor), send_request("second"))), Exception)
+    turn.monkeypatch.undo()
+    assert executor.contexts == []  # the run never began: nothing of it was saved first
+    return False
+
+
+async def its_boundary_is_a_task(turn: Turn) -> bool:
+    """The run ends with a whole ``Task``; the SDK ignores a ``Task`` for a task it has, so only its status counts."""
+
+    async def ends_with_a_task(context: RequestContext, events: EventQueue) -> None:
+        await events.enqueue_event(
+            a2a_pb2.Task(id=context.task_id, context_id=context.context_id, status=a2a_pb2.TaskStatus(state=COMPLETED))
+        )
+
+    result = await run_a_turn(turn, ends_with_a_task)
+    assert result.status.state == COMPLETED
+    await within(turn.fake.wait_for_call(lambda call: call[0] == "SettleTask"))
+    assert turn.fake.tasks[result.id][0].status.state == COMPLETED
+    return True
+
+
+async def the_sdk_never_hands_its_boundary_to_the_store(turn: Turn) -> bool:
+    """Whatever an SDK path may drop, the boundary that never reaches the store frees the session after the grace."""
+    process = TaskManager.process
+
+    async def dropping_boundaries(self: TaskManager, event: Any) -> Any:
+        match event:
+            case a2a_pb2.TaskStatusUpdateEvent() if event.status.state in BOUNDARY_STATES:
+                return event
+            case _:
+                return await process(self, event)
+
+    turn.monkeypatch.setattr(TaskManager, "process", dropping_boundaries)
+    turn.monkeypatch.setattr(turn.store, "_handoff_grace", 0.05)
+    await run_a_turn(turn, completes)
+    turn.monkeypatch.undo()
+    return False
+
+
+@pytest.mark.parametrize(
+    "end",
+    [
+        pytest.param(settles, id="settled"),
+        pytest.param(pauses_for_input, id="paused-for-input"),
+        pytest.param(raises, id="its-run-raised"),
+        pytest.param(returns_without_a_boundary, id="its-run-returned-without-a-boundary"),
+        pytest.param(its_boundary_save_fails, id="its-boundary-UpdateTask-failed"),
+        pytest.param(its_boundary_fails_before_its_rpc, id="its-boundary-save-failed-before-its-rpc"),
+        pytest.param(its_commit_fails, id="its-commit-hook-raised"),
+        pytest.param(its_settle_fails_after_the_commit, id="its-SettleTask-failed-after-the-commit"),
+        pytest.param(it_is_cancelled, id="it-was-cancelled"),
+        pytest.param(its_client_left_before_the_run_began, id="its-client-left-before-its-run-began"),
+        pytest.param(
+            the_sdk_consumer_died_before_the_boundary_was_published, id="L1-sdk-consumer-died-then-boundary-published"
+        ),
+        pytest.param(
+            the_sdk_consumer_died_with_the_boundary_queued, id="L1-sdk-consumer-died-with-the-boundary-queued"
+        ),
+        pytest.param(the_sdk_failed_the_task_while_the_run_ended, id="L1-sdk-failed-the-task-as-the-run-ended"),
+        pytest.param(the_sdk_consumer_died_before_the_first_save, id="sdk-consumer-died-before-the-first-save"),
+        pytest.param(
+            it_is_cancelled_while_its_boundary_waits_for_the_store, id="cancelled-after-its-boundary-was-published"
+        ),
+        pytest.param(its_boundary_is_a_task, id="its-boundary-was-a-whole-task"),
+        pytest.param(the_sdk_never_hands_its_boundary_to_the_store, id="the-sdk-never-handed-the-boundary-over"),
+    ],
+)
+async def test_every_way_a_turn_can_end_frees_the_session_and_commits_only_a_settled_turn(
+    serve: Callable[[AgentExecutor], SubstrateRequestHandler],
+    store: KAgentTaskStore,
+    fake: FakeTaskStoreService,
+    memory: Memory,
+    monkeypatch: pytest.MonkeyPatch,
+    end: Callable[[Turn], Awaitable[bool]],
+) -> None:
+    before = memory.committed()
+
+    committed = await end(Turn(serve, store, fake, memory, monkeypatch))
+    await the_session_is_free(serve, store)
+
+    assert (memory.committed() != before) is committed
+    assert memory.staged() == []
+
+
+# --- only the boundary the run published commits its work ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("published", "saved", "hooks"),
+    [
+        pytest.param(COMPLETED, COMPLETED, ["commit"], id="the-runs-own-boundary-commits"),
+        pytest.param(COMPLETED, FAILED, ["discard"], id="the-sdks-failed-in-its-place-discards"),
+        pytest.param(None, COMPLETED, ["commit"], id="a-run-that-published-nothing-yet-keeps-the-rule-before"),
+    ],
+)
+async def test_the_store_commits_only_the_boundary_the_run_published(
+    store: KAgentTaskStore,
+    fake: FakeTaskStoreService,
+    published: a2a_pb2.TaskState | None,
+    saved: a2a_pb2.TaskState,
+    hooks: list[str],
+) -> None:
+    calls: list[str] = []
+
+    async def commit() -> None:
+        calls.append("commit")
+
+    async def discard() -> None:
+        calls.append("discard")
+
+    context = ServerCallContext()
+    task = a2a_pb2.Task(id="task-1", context_id="context-1", status=a2a_pb2.TaskStatus(state=WORKING))
+    await within(store.save(task, context))
+    context.state.update({NATIVE_SETTLED_KEY: True, BEFORE_SETTLE_KEY: commit, ON_UNSETTLED_KEY: discard})
+    if published is not None:
+        context.state[PUBLISHED_KEY] = a2a_pb2.TaskStatus(state=published)
+    task.status.state = saved
+
+    await within(store.save(task, context))
+
+    assert calls == hooks
+    assert fake.calls[-1] == ("SettleTask", "task-1", fake.tasks["task-1"][1])
+
+
+# --- the reservation still holds the session until the store took the turn ----------------------------------------------
+
+
+async def test_a_send_while_the_published_boundary_waits_for_the_store_is_refused_and_the_turn_commits(
+    serve: Callable[[AgentExecutor], SubstrateRequestHandler],
+    store: KAgentTaskStore,
+    fake: FakeTaskStoreService,
+    memory: Memory,
+) -> None:
+    before = memory.committed()
+    working = fake.hold("UpdateTask", lambda request: request.task.status.state == WORKING)
+
+    async def script(context: RequestContext, events: EventQueue) -> None:
+        await events.enqueue_event(status(context, WORKING))
+        await events.enqueue_event(status(context, COMPLETED))
+
+    executor = ScriptedExecutor(staging(memory, script))
+    handler = serve(executor)
+    first = asyncio.create_task(send_unary(handler, send_request("second")))
+    await within(executor.stopped.wait())
+    await within(fake.wait_for_call(lambda call: call[0] == "UpdateTask"))
+    await yield_to_the_loop()  # the run stopped and published its boundary; the SDK has not handed it over yet
+    calls = list(fake.calls)
+
+    refused = await outcome_of(send_unary(handler, send_request("too early", task_id="task-too-early")))
+
+    assert isinstance(refused, UnsupportedOperationError) and refused.message == "session already has active work"
+    assert fake.calls == calls  # the refused send persisted nothing
+    working.set()
+    answered = await outcome_of(first)
+    assert answered.status.state == COMPLETED
+    assert memory.hooks == ["commit"] and memory.committed() != before and memory.staged() == []
+    await the_session_is_free(serve, store)
+
+
+async def test_the_handoff_grace_never_ends_a_turn_while_the_store_is_saving(
+    serve: Callable[[AgentExecutor], SubstrateRequestHandler],
+    store: KAgentTaskStore,
+    fake: FakeTaskStoreService,
+    memory: Memory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    grace = 0.1
+    monkeypatch.setattr(store, "_handoff_grace", grace)
+    working = fake.hold("UpdateTask", lambda request: request.task.status.state == WORKING)
+
+    async def script(context: RequestContext, events: EventQueue) -> None:
+        await events.enqueue_event(status(context, WORKING))
+        await events.enqueue_event(status(context, COMPLETED))
+
+    executor = ScriptedExecutor(staging(memory, script))
+    first = asyncio.create_task(send_unary(serve(executor), send_request("second")))
+    await within(executor.stopped.wait())
+    await within(fake.wait_for_call(lambda call: call[0] == "UpdateTask"))
+    # The controller is slow: the save before the boundary takes several grace periods.
+    await asyncio.sleep(5 * grace)
+    working.set()
+
+    answered = await outcome_of(first)
+
+    assert answered.status.state == COMPLETED
+    assert memory.hooks == ["commit"] and memory.staged() == []
+    await the_session_is_free(serve, store)
+
+
+async def test_a_turn_let_go_while_its_boundary_waits_admits_the_next_send_at_once(
+    serve: Callable[[AgentExecutor], SubstrateRequestHandler],
+    store: KAgentTaskStore,
+    fake: FakeTaskStoreService,
+    memory: Memory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The run has stopped: its unwinding no longer holds the session once the store let the turn go."""
+    working = fake.hold("UpdateTask", lambda request: request.task.status.state == WORKING)
+    fake.fail("UpdateTask", grpc.StatusCode.INTERNAL)  # the WORKING save, which the boundary waits behind, fails
+    admitted_on_release: list[bool] = []
+    release = store._release
+
+    def admitting(reservation: TurnReservation) -> None:
+        release(reservation)
+        if not admitted_on_release:
+            probe = store.reserve()
+            admitted_on_release.append(probe is not None)
+            if probe is not None:
+                release(probe)
+
+    monkeypatch.setattr(store, "_release", admitting)
+
+    async def script(context: RequestContext, events: EventQueue) -> None:
+        await events.enqueue_event(status(context, WORKING))
+        await events.enqueue_event(status(context, COMPLETED))
+
+    executor = ScriptedExecutor(staging(memory, script))
+    sending = asyncio.create_task(send_unary(serve(executor), send_request("second")))
+    await within(executor.stopped.wait())
+    await within(fake.wait_for_call(lambda call: call[0] == "UpdateTask"))
+    await yield_to_the_loop()  # the boundary is published, and waits behind the WORKING save
+    working.set()
+
+    assert isinstance(await outcome_of(sending), Exception)
+    assert admitted_on_release == [True]
+    await the_session_is_free(serve, store)
+    assert memory.hooks == ["discard"] and memory.staged() == []
+
+
+# --- (L3) a drain that aborts finishes, whatever still holds the session -----------------------------------------------
+
+Unwedge = Callable[[], Awaitable[None]]
+
+
+async def nothing(*_: Any) -> None:
+    pass
+
+
+async def nothing_releases_the_turn(turn: Turn) -> tuple[TurnReservation | None, Unwedge]:
+    """A reservation that no path releases: the leak a defect not known yet would leave."""
+    reservation = turn.store.reserve()
+    assert reservation is not None
+    return reservation, nothing
+
+
+async def a_run_ignores_its_cancellation(turn: Turn) -> tuple[TurnReservation | None, Unwedge]:
+    """A native run that the drain's cancellation does not stop, so its turn does not unwind in time."""
+    stop = asyncio.Event()
+
+    async def stubborn(context: RequestContext, events: EventQueue) -> None:
+        await events.enqueue_event(status(context, WORKING))
+        with suppress(asyncio.CancelledError):
+            await asyncio.Event().wait()
+        await stop.wait()
+
+    executor = ScriptedExecutor(stubborn)
+    sending = asyncio.create_task(send_unary(turn.serve(executor), send_request("stuck")))
+    await within(executor.started.wait())
+    await within(turn.fake.wait_for_call(lambda call: call[0] == "UpdateTask"))
+
+    async def unwedge() -> None:
+        stop.set()
+        await outcome_of(sending)
+
+    return turn.store._reservation, unwedge
+
+
+async def an_sdk_consumer_died_under_the_turn(turn: Turn) -> tuple[TurnReservation | None, Unwedge]:
+    """(L1) The leak the drain met: the turn's boundary dropped by the SDK's dead consumer."""
+    await the_sdk_consumer_died_before_the_boundary_was_published(turn)
+    return None, nothing
+
+
+@pytest.mark.parametrize(
+    "wedge",
+    [
+        pytest.param(nothing_releases_the_turn, id="a-reservation-nothing-releases"),
+        pytest.param(a_run_ignores_its_cancellation, id="a-run-that-ignores-the-abort"),
+        pytest.param(an_sdk_consumer_died_under_the_turn, id="L1-an-sdk-consumer-died-under-the-turn"),
+    ],
+)
+async def test_a_drain_completes_and_lets_the_sessions_turn_go(
+    serve: Callable[[AgentExecutor], SubstrateRequestHandler],
+    store: KAgentTaskStore,
+    fake: FakeTaskStoreService,
+    memory: Memory,
+    monkeypatch: pytest.MonkeyPatch,
+    wedge: Callable[[Turn], Awaitable[tuple[TurnReservation | None, Unwedge]]],
+) -> None:
+    held, unwedge = await wedge(Turn(serve, store, fake, memory, monkeypatch))
+
+    # A drain timeout of 0 has passed before anything can end, and the abort's grace (0 here) right after it.
+    assert await within(store.drain(0)) is True
+
+    assert held is None or not held.held
+    assert [call[0] for call in fake.calls][-1] == "ReportIdle"
+    await unwedge()
+    await within(store.idle.wait_inactive())
