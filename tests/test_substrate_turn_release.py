@@ -45,10 +45,11 @@ from orchestrator_agent.substrate.task_store import (
     KAgentTaskStore,
     TurnReservation,
 )
+from tests import substrate_fakes
 from tests.substrate_fakes import (
-    TIMEOUT,
     FakeTaskStoreService,
     ScriptedExecutor,
+    ended,
     fake_controller,
     send_request,
     status,
@@ -199,18 +200,6 @@ class Turn:
     fake: FakeTaskStoreService
     memory: Memory
     monkeypatch: pytest.MonkeyPatch
-
-
-async def ended(sending: Awaitable[Any]) -> asyncio.Future[Any]:
-    """The send, once it has ended; fails the test when it has not within the bound.
-
-    Not :func:`within`: the SDK's subscription swallows the cancellation a timeout sends, so a send that never ended
-    would return whatever the task holds by then instead of failing.
-    """
-    future = asyncio.ensure_future(sending)
-    done, _ = await asyncio.wait({future}, timeout=TIMEOUT)
-    assert done, "the send did not end"
-    return future
 
 
 async def outcome_of(sending: Awaitable[Any]) -> Any:
@@ -939,3 +928,30 @@ async def test_a_drain_completes_and_lets_the_sessions_turn_go(
     assert [call[0] for call in fake.calls][-1] == "ReportIdle"
     await unwedge()
     await within(store.idle.wait_inactive())
+
+
+# --- the tests' own bound: a send that swallows a cancellation fails the test, and does not outlive it ----------------
+
+
+async def swallowing_send(created: asyncio.Event) -> str:
+    """An SDK ``on_message_send``: its subscription swallows a cancellation, then it waits for its task to exist."""
+    with suppress(asyncio.CancelledError):
+        await asyncio.Event().wait()
+    await created.wait()
+    return "a stale result"
+
+
+@pytest.mark.parametrize("created", [True, False], ids=["its-task-was-created", "its-task-never-is"])
+async def test_the_bounded_wait_fails_a_stuck_send_and_leaves_nothing_running(
+    monkeypatch: pytest.MonkeyPatch, created: bool
+) -> None:
+    monkeypatch.setattr(substrate_fakes, "TIMEOUT", 0.05)
+    task_created = asyncio.Event()
+    if created:
+        task_created.set()
+    send = asyncio.ensure_future(swallowing_send(task_created))
+
+    with pytest.raises(TimeoutError):
+        await within(send)
+
+    assert send.done()  # nothing left for the loop's close to wait on

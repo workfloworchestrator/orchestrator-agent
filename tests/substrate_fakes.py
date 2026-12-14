@@ -27,13 +27,52 @@ from orchestrator_agent.substrate.stubs import bootstrap_pb2, bootstrap_pb2_grpc
 
 # Bounds every wait, so a regression fails the test instead of hanging it.
 TIMEOUT = 5.0
+# How long a wait that timed out keeps cancelling what it waited for, so nothing it started outlives the test.
+STOP_TIMEOUT = 1.0
+_STOP_INTERVAL = 0.05
 
 Script = Callable[[RequestContext, EventQueue], Awaitable[None]]
 _T = TypeVar("_T")
 
 
 async def within(awaitable: Awaitable[_T]) -> _T:
-    return await asyncio.wait_for(awaitable, TIMEOUT)
+    """Await ``awaitable`` for at most :data:`TIMEOUT` seconds; past that the test fails with ``TimeoutError``.
+
+    Safe around an A2A SDK send, which ``asyncio.wait_for`` is not: the SDK's subscription swallows the cancellation a
+    timeout sends (``ActiveTask.subscribe``), and ``on_message_send`` then waits, without a bound, for its task to be
+    created (``ActiveTask.get_task``). ``wait_for`` waits for the cancelled awaitable to end, so it returns that send's
+    stale result, or never returns, and the loop's close hangs on the send after the test. See :func:`ended`.
+    """
+    return (await ended(awaitable)).result()
+
+
+async def ended(awaitable: Awaitable[_T]) -> asyncio.Future[_T]:
+    """``awaitable`` as a future that has ended, within :data:`TIMEOUT` seconds; else ``TimeoutError``.
+
+    It waits without cancelling, so whatever the awaitable swallows cannot turn a timeout into a result. Once timed out
+    it cancels the awaitable until it ends (each cancellation may be swallowed once more), for :data:`STOP_TIMEOUT`
+    seconds, so it does not outlive the test. The future holds the result or the exception, for a test that checks how
+    the awaitable ended.
+    """
+    future = asyncio.ensure_future(awaitable)
+    try:
+        done, _ = await asyncio.wait({future}, timeout=TIMEOUT)
+    except asyncio.CancelledError:
+        future.cancel()
+        raise
+    if not done:
+        await _stop(future)
+        raise TimeoutError(f"not done within {TIMEOUT} s")
+    return future
+
+
+async def _stop(future: asyncio.Future[Any]) -> None:
+    """Cancel ``future`` until it has ended, or :data:`STOP_TIMEOUT` seconds passed."""
+    attempts = round(STOP_TIMEOUT / _STOP_INTERVAL)
+    while not future.done() and attempts:
+        future.cancel()
+        await asyncio.wait({future}, timeout=_STOP_INTERVAL)
+        attempts -= 1
 
 
 async def until(condition: Callable[[], bool]) -> None:
