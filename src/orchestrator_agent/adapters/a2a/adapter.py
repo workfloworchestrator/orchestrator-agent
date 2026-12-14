@@ -79,7 +79,8 @@ from orchestrator_agent.adapters.a2a.kagent import (
     request,
 )
 from orchestrator_agent.capabilities.spec import skills_from_specs
-from orchestrator_agent.form_fill.start import question
+from orchestrator_agent.form_fill.ledger import StartLedger
+from orchestrator_agent.form_fill.start import question, truthful
 from orchestrator_agent.mcp_client import is_no_person_token
 from orchestrator_agent.offload import off_loop
 from orchestrator_agent.persistence import (
@@ -170,6 +171,7 @@ class WFOAgentExecutor(AgentExecutor):
         turns: ConversationLocks | None = None,
         commit_before_settle: bool = False,
         token_reader: Callable[[RequestContext], str | None] | None = None,
+        start_ledger: StartLedger | None = None,
     ) -> None:
         """By default the standalone agent's executor; substrate mode passes the rest (see ``app.build_agent_executor``).
 
@@ -178,7 +180,8 @@ class WFOAgentExecutor(AgentExecutor):
         committed by the task store just before it settles the task (``BEFORE_SETTLE_KEY``), and discarded when it
         cannot (``ON_UNSETTLED_KEY``), instead of right after the run. ``token_reader`` reads the person's token of a
         request; with one, a request without a token fails before the run. Without one, the token is the message's
-        ``auth_token`` metadata, and a request without it runs as the service.
+        ``auth_token`` metadata, and a request without it runs as the service. ``start_ledger`` is the form-fill
+        skill's (substrate mode): a person's denial of a start it has a record of tells the model the truth about it.
         """
         self.agent = agent
         self._state: StateBackend = (
@@ -187,6 +190,7 @@ class WFOAgentExecutor(AgentExecutor):
         self._locks = ConversationLocks() if turns is None else turns
         self._commit_before_settle = commit_before_settle
         self._token_reader = token_reader
+        self._start_ledger = start_ledger
         self._running: set[str] = set()  # the tasks whose run is in progress
         self._cancel_requested: set[str] = set()  # of those, the ones the client cancelled (the SDK wrote that)
 
@@ -306,6 +310,8 @@ class WFOAgentExecutor(AgentExecutor):
                     # From a caller that cannot answer the pause, a message declines the start for now.
                     words = "" if hitl else (user_input or "").strip()
                     decided = settle(prior_state, waiting[0], decision(waiting[0], context), words)
+                    if decided is not None and self._start_ledger is not None:
+                        decided = await truthful(self._start_ledger, conversation, waiting, decided, prior_state)
                     if decided is None:
                         # No decision: the start is shown again (kagent shows one pause per call of this agent).
                         await self._send(updater, prior_state, "")

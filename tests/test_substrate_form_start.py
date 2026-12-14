@@ -40,6 +40,8 @@ from orchestrator_agent.adapters.a2a.adapter import NO_PERSON_TOKEN_MESSAGE
 from orchestrator_agent.adapters.a2a.kagent import HITL_EXTENSION_URI
 from orchestrator_agent.form_fill import FormFillCapability, FormFillSkill
 from orchestrator_agent.form_fill.ledger import ledger_digest
+from orchestrator_agent.form_fill.start import REJECTED, pending_start
+from orchestrator_agent.persistence import load_messages
 from orchestrator_agent.state import SearchState
 from orchestrator_agent.substrate.start_ledger import FileStartLedger
 from orchestrator_agent.tool_names import START_WORKFLOW_FORM_TOOL, START_WORKFLOW_TOOL
@@ -199,6 +201,14 @@ def ledgered(data_dir: Path) -> FormFillSkill:
     return FormFillSkill(ledger=FileStartLedger(data_dir))
 
 
+def recording(
+    serve: Callable[..., Any], core: FakeCore, model: ScriptedModel, data_dir: Path, controller: Any = None
+) -> Any:
+    """The runtime as ``build_agent_executor`` makes it: one ledger, the skill's and the executor's."""
+    skill = ledgered(data_dir)
+    return serve(form_agent(core, model, skill), None, controller, start_ledger=skill.ledger)
+
+
 def recorded(data_dir: Path, call_id: str) -> Path:
     """The ledger's file of the start ``call_id`` made in the conversation ``chat-1``."""
     return data_dir / "orchestrator-agent" / "started" / ledger_digest("chat-1") / f"{ledger_digest(call_id)}.json"
@@ -236,7 +246,7 @@ async def test_an_approval_replayed_after_a_failed_boundary_does_not_start_twice
     core, model = FakeCore(), ScriptedModel(again=boundary == INPUT_REQUIRED)
 
     async with fake_controller() as controller, AsyncExitStack() as runtime:
-        served = await runtime.enter_async_context(serve(form_agent(core, model, ledgered(data_dir)), None, controller))
+        served = await runtime.enter_async_context(recording(serve, core, model, data_dir, controller))
         pause, call_id = await paused(served)
         at_the_pause = state_file(data_dir, "chat-1").read_bytes()
         served.fake.fail_when("UpdateTask", grpc.StatusCode.ABORTED, the_boundary(boundary, call_id))
@@ -249,9 +259,7 @@ async def test_an_approval_replayed_after_a_failed_boundary_does_not_start_twice
         started_once = list(core.created)
         if restarted:  # a new process: a new runtime, agent, skill and ledger, on the same volume and controller
             await runtime.aclose()
-            served = await runtime.enter_async_context(
-                serve(form_agent(core, model, ledgered(data_dir)), None, controller)
-            )
+            served = await runtime.enter_async_context(recording(serve, core, model, data_dir, controller))
 
         shown_again = await within(served.send("well?", HITL, context_id="chat-1", task_id=pause.task.id))
         replayed = await approve(served, pause.task.id, waiting_call(shown_again))
@@ -297,7 +305,7 @@ async def test_an_approved_start_runs_once_is_recorded_and_each_turn_settles_onc
 ) -> None:
     core, model = FakeCore(), ScriptedModel()
 
-    async with serve(form_agent(core, model, ledgered(data_dir))) as served:
+    async with recording(serve, core, model, data_dir) as served:
         pause, call_id = await paused(served)
         done = await approve(served, pause.task.id, call_id)
         calls = served.fake.calls
@@ -315,7 +323,7 @@ async def test_a_ledger_that_cannot_be_read_fails_the_replay_without_calling_cor
 ) -> None:
     core, model = FakeCore(), ScriptedModel()
 
-    async with serve(form_agent(core, model, ledgered(data_dir))) as served:
+    async with recording(serve, core, model, data_dir) as served:
         pause, call_id = await paused(served)
         at_the_pause = state_file(data_dir, "chat-1").read_bytes()
         served.fake.fail_when("UpdateTask", grpc.StatusCode.ABORTED, the_boundary(COMPLETED, call_id))
@@ -329,3 +337,138 @@ async def test_a_ledger_that_cannot_be_read_fails_the_replay_without_calling_cor
     assert [entry["event"] for entry in logs if entry["log_level"] == "error"] == ["A2A execute: Task failed"]
     assert len(core.created) == 1 and len(model.told) == 1  # no second start, and the model was not run on
     assert state_file(data_dir, "chat-1").read_bytes() == at_the_pause  # still waiting for the decision
+
+
+# --- any failure of the approving turn after the start: the approval comes back ------------------------------------
+
+
+@dataclass
+class FailingAfterTheStart(ScriptedModel):
+    """The model provider fails once it was given the start's result: the turn fails after core started the process."""
+
+    fail_once: bool = True
+
+    def __call__(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        last = messages[-1]
+        told = (
+            [part for part in last.parts if isinstance(part, ToolReturnPart)] if isinstance(last, ModelRequest) else []
+        )
+        if self.fail_once and [part.tool_name for part in told] == [START_WORKFLOW_TOOL]:
+            self.fail_once = False
+            self.told.append(told[0].content)
+            raise RuntimeError("the model provider failed after the start")
+        return super().__call__(messages, info)
+
+
+@pytest.mark.parametrize(
+    ("ledger", "processes"),
+    [
+        pytest.param(True, 1, id="substrate-with-the-ledger-starts-once"),
+        pytest.param(False, 2, id="without-a-ledger-the-approval-shown-again-starts-again"),
+    ],
+)
+async def test_a_turn_that_fails_after_its_start_shows_the_approval_again(
+    serve: Callable[..., Any], data_dir: Path, ledger: bool, processes: int
+) -> None:
+    """Not only a failed boundary: any failure of the approving turn after the start rolls the memory back."""
+    core, model = FakeCore(), FailingAfterTheStart()
+    runtime = recording(serve, core, model, data_dir) if ledger else serve(form_agent(core, model))
+
+    with capture_logs():  # the failed run is logged with its traceback: captured, not rendered
+        async with runtime as served:
+            pause, call_id = await paused(served)
+            failed = await approve(served, pause.task.id, call_id)
+            shown_again = await within(served.send("well?", HITL, context_id="chat-1"))
+            again = await approve(served, shown_again.task.id, waiting_call(shown_again))
+
+    assert failed.task.status.state == FAILED
+    assert waiting_call(shown_again) == call_id  # the memory went back to the pause
+    assert again.task.status.state == COMPLETED
+    assert len(core.created) == processes
+    assert (model.told[1] == model.told[0]) is ledger  # with the ledger, the model is told the first start
+
+
+# --- a rejection of a start that was already made tells the truth -------------------------------------------------
+
+
+def deciding(call_id: str, reason: str) -> dict[str, Any]:
+    """The person's rejection of the call, with or without a reason, as kagent's HITL extension carries it."""
+    approval = {"id": call_id, "approved": False, "rejection_reason": reason}
+    return {HITL_EXTENSION_URI: {"type": "tool_approval_response", "approvals": [approval]}}
+
+
+def committed_state(data_dir: Path) -> dict[str, Any]:
+    document: dict[str, Any] = json.loads(state_file(data_dir, "chat-1").read_bytes())
+    return document["state"]
+
+
+@pytest.mark.parametrize("reason", [pytest.param("", id="rejected"), pytest.param("make it 1G", id="with-a-reason")])
+@pytest.mark.parametrize(
+    ("before", "told"),
+    [
+        pytest.param("started", "had already been made: the orchestrator started process", id="after-a-recorded-start"),
+        pytest.param("unknown", "whether the orchestrator started the workflow is unknown", id="after-an-attempt"),
+    ],
+)
+async def test_a_rejection_of_a_start_made_already_says_so(
+    serve: Callable[..., Any], data_dir: Path, before: str, told: str, reason: str
+) -> None:
+    core, model = FakeCore(), ScriptedModel()
+
+    with capture_logs():
+        async with recording(serve, core, model, data_dir) as served:
+            pause, call_id = await paused(served)
+            if before == "unknown":  # core's answer never arrives: the attempt stays
+                core.refuse_start = RuntimeError("the connection to core was reset")
+            served.fake.fail_when("UpdateTask", grpc.StatusCode.ABORTED, the_boundary(COMPLETED, call_id))
+            await ended(served.send("", HITL, context_id="chat-1", task_id=pause.task.id, carries=approving(call_id)))
+            await within(served.faults.rolled_back.wait())
+            core.refuse_start = None
+            rejected = await within(
+                served.send("", HITL, context_id="chat-1", task_id=pause.task.id, carries=deciding(call_id, reason))
+            )
+
+    record = json.loads(recorded(data_dir, call_id).read_bytes())
+    denial = model.told[-1]
+    assert rejected.task.status.state == COMPLETED
+    assert told in denial and "nothing was started" not in denial
+    if before == "started":
+        assert record["process_id"] in denial  # the process the person has to know about
+    assert len(core.created) == (1 if before == "started" else 0)  # the rejection called core for nothing
+    # The form is closed and nothing waits: no second start can come from it.
+    after = committed_state(data_dir)
+    assert after["form_fill"] is None
+    assert pending_start(load_messages(after["message_history"]) or []) is None
+
+
+@pytest.mark.parametrize("ledger", [pytest.param(True, id="with-a-ledger"), pytest.param(False, id="standalone")])
+async def test_a_rejection_with_no_record_is_told_as_before(
+    serve: Callable[..., Any], data_dir: Path, ledger: bool
+) -> None:
+    core, model = FakeCore(), ScriptedModel()
+    runtime = recording(serve, core, model, data_dir) if ledger else serve(form_agent(core, model))
+
+    async with runtime as served:
+        pause, call_id = await paused(served)
+        await within(served.send("", HITL, context_id="chat-1", task_id=pause.task.id, carries=deciding(call_id, "")))
+
+    assert model.told == [REJECTED] and core.created == []
+
+
+async def test_without_a_ledger_a_rejection_after_a_rolled_back_start_still_says_nothing_was_started(
+    serve: Callable[..., Any],
+) -> None:
+    """Standalone has no ledger (pinned): its rejection text cannot know about a start a rolled-back turn made."""
+    core, model = FakeCore(), ScriptedModel()
+
+    with capture_logs():
+        async with serve(form_agent(core, model)) as served:
+            pause, call_id = await paused(served)
+            served.fake.fail_when("UpdateTask", grpc.StatusCode.ABORTED, the_boundary(COMPLETED, call_id))
+            await ended(served.send("", HITL, context_id="chat-1", task_id=pause.task.id, carries=approving(call_id)))
+            await within(served.faults.rolled_back.wait())
+            await within(
+                served.send("", HITL, context_id="chat-1", task_id=pause.task.id, carries=deciding(call_id, ""))
+            )
+
+    assert len(core.created) == 1 and model.told[-1] == REJECTED

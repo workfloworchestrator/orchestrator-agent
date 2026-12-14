@@ -1,8 +1,10 @@
 """The start ledger on the volume (``FileStartLedger``) and the form-fill start that uses it.
 
-What the start does with a ledger: it records the start core answered under the conversation and the tool call, and
-the same call approved again gets the recorded result back without a second start. What the ledger is on disk:
-hashed names, private modes whatever the umask, atomic writes, nothing but hashes in the logs.
+What the start does with a ledger: before ``create_workflow`` it records an ``attempting`` record under the
+conversation and the tool call; core's answer makes it ``started`` (a process) or removes it (core started nothing),
+and an answer that never came leaves it. The same call approved again gets the recorded result back, or is told the
+outcome is unknown, and core is not called. What the ledger is on disk: hashed names, private modes whatever the
+umask, atomic writes, new folders synced into their parents, nothing but hashes in the logs.
 """
 
 from __future__ import annotations
@@ -11,17 +13,22 @@ import os
 
 os.environ.setdefault("DATABASE_URI", "postgresql://test:test@localhost:5432/test")
 
+import asyncio
 import json
 import stat
-from collections.abc import Iterator
-from datetime import UTC, datetime
+import threading
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 import pytest
+from orchestrator.core.schemas.mcp_tools import WorkflowFormPage
+from pydantic_ai import DeferredToolResults, ModelRetry, ToolDenied
+from pydantic_ai.messages import ToolCallPart
 from structlog.testing import capture_logs
 
+from orchestrator_agent import offload
 from orchestrator_agent.form_fill import build_form_fill_skill
 from orchestrator_agent.form_fill.ledger import (
     StartLedgerError,
@@ -29,46 +36,76 @@ from orchestrator_agent.form_fill.ledger import (
     bind_conversation,
     ledger_digest,
 )
-from orchestrator_agent.form_fill.skill import FormFillSkill
+from orchestrator_agent.form_fill.skill import NOT_RECORDED, OUTCOME_UNKNOWN, FormFillSkill
+from orchestrator_agent.form_fill.start import REJECTED, truthful
+from orchestrator_agent.mcp_client import NoPersonTokenError
 from orchestrator_agent.settings import agent_settings
-from orchestrator_agent.state import FormFillSession, FormPhase, SearchState
+from orchestrator_agent.state import ApprovalStop, FormFillSession, FormPhase, SearchState
+from orchestrator_agent.substrate import start_ledger as start_ledger_module
 from orchestrator_agent.substrate.start_ledger import FileStartLedger
-from orchestrator_agent.tool_names import CREATE_WORKFLOW_TOOL
-from tests.substrate_fakes import within
+from orchestrator_agent.tool_names import CREATE_WORKFLOW_TOOL, GET_WORKFLOW_FORM_TOOL, START_WORKFLOW_TOOL
+from tests.substrate_fakes import ended, within
 
 PAGES = [{"customer_id": "c-1"}]
+WORKFLOW = "create_port"
 
 
 class Core:
-    """Core's ``create_workflow``: a new process each time; what it was asked to start."""
+    """Core's ``create_workflow``: a new process each time, or ``fail`` raised; and its form tool, for a refusal.
 
-    def __init__(self) -> None:
+    ``seen_attempt`` notes, for each ``create_workflow``, whether its record was ``attempting`` on disk right then.
+    """
+
+    def __init__(self, fail: Callable[[], BaseException] | None = None, root: Path | None = None) -> None:
+        self.fail = fail
+        self.root = root
         self.created: list[dict[str, Any]] = []
+        self.calls: list[str] = []
+        self.seen_attempt: list[bool] = []
 
     async def __call__(self, name: str, args: dict[str, Any]) -> Any:
+        self.calls.append(name)
+        if name == GET_WORKFLOW_FORM_TOOL:  # the start's verdict on its pages after a refusal: no page rejected
+            return WorkflowFormPage(page=0, complete=True, status="complete").model_dump(mode="json", by_alias=True)
         assert name == CREATE_WORKFLOW_TOOL
+        if self.root is not None:
+            self.seen_attempt.append(on_disk(self.root, "chat-1", "call-1") == "attempting")
+        if self.fail is not None:
+            raise self.fail()
         self.created.append(args)
         return {"id": str(uuid4())}
 
 
-def confirming() -> SearchState:
-    session = FormFillSession(workflow_key="create_port", status=FormPhase.CONFIRMING, page_inputs=list(PAGES))
+def confirming(workflow: str = WORKFLOW) -> SearchState:
+    session = FormFillSession(workflow_key=workflow, status=FormPhase.CONFIRMING, page_inputs=list(PAGES))
     return SearchState(hitl=True, form_fill=session)
 
 
-async def start(skill: FormFillSkill, core: Core, conversation: str | None, call_id: str | None) -> dict[str, Any]:
+async def start(
+    skill: FormFillSkill, core: Any, conversation: str | None, call_id: str | None, workflow: str = WORKFLOW
+) -> dict[str, Any]:
     """The approved start of a complete form, in ``conversation``, by the tool call ``call_id``."""
     with bind_conversation(conversation):
-        return await within(skill.start(confirming(), core, approved=True, call_id=call_id))
+        return await within(skill.start(confirming(workflow), core, approved=True, call_id=call_id))
 
 
 def record(result: dict[str, Any] | None = None) -> StartRecord:
-    told = result or {"status": "started", "process_id": str(uuid4())}
-    return StartRecord(process_id=told.get("process_id"), result=told, recorded_at=datetime.now(UTC))
+    return StartRecord.started(WORKFLOW, result or {"status": "started", "process_id": str(uuid4())})
 
 
 def files(root: Path) -> list[Path]:
     return sorted(path for path in root.rglob("*") if path.is_file())
+
+
+def record_file(root: Path, conversation: str, call_id: str) -> Path:
+    started = root / "orchestrator-agent" / "started"
+    return started / ledger_digest(conversation) / f"{ledger_digest(call_id)}.json"
+
+
+def on_disk(root: Path, conversation: str, call_id: str) -> str | None:
+    """The status of the call's record on disk; None without one."""
+    target = record_file(root, conversation, call_id)
+    return str(json.loads(target.read_bytes())["status"]) if target.exists() else None
 
 
 # --- what the start does with the ledger ---------------------------------------------------------------------------
@@ -95,6 +132,17 @@ async def test_a_start_is_made_once_per_conversation_and_tool_call(
     assert told_first["status"] == told_then["status"] == "started"
 
 
+async def test_the_attempt_is_on_disk_before_core_is_called_and_becomes_the_start(tmp_path: Path) -> None:
+    core = Core(root=tmp_path)
+
+    told = await start(FormFillSkill(ledger=FileStartLedger(tmp_path)), core, "chat-1", "call-1")
+
+    assert core.seen_attempt == [True]  # the attempt was durable when core received the start
+    document = json.loads(record_file(tmp_path, "chat-1", "call-1").read_bytes())
+    assert (document["status"], document["workflow_key"], document["result"]) == ("started", WORKFLOW, told)
+    assert document["process_id"] == told["process_id"]
+
+
 async def test_the_record_survives_a_restart(tmp_path: Path) -> None:
     core = Core()
     told = await start(FormFillSkill(ledger=FileStartLedger(tmp_path)), core, "chat-1", "call-1")
@@ -116,11 +164,134 @@ async def test_a_replay_closes_the_form_as_the_start_did(tmp_path: Path) -> None
     assert state.form_fill is None and len(core.created) == 1
 
 
-class BrokenLedger:
-    """A ledger whose reads or writes fail."""
+def _refused_by_core() -> BaseException:
+    return ModelRetry("Workflow create_port cannot be started: core refused it")
 
-    def __init__(self, *, read: bool = True, write: bool = True) -> None:
-        self.read, self.write = read, write
+
+def _no_persons_token() -> BaseException:
+    return NoPersonTokenError("no person's token reached the agent; Core is not called as the service")
+
+
+@pytest.mark.parametrize(
+    ("fail", "raises"),
+    [
+        pytest.param(_refused_by_core, False, id="core-refused-the-start"),
+        pytest.param(_no_persons_token, True, id="nothing-sent-without-the-persons-token"),
+    ],
+)
+async def test_a_start_core_answered_with_nothing_started_forgets_its_attempt_and_may_start_again(
+    tmp_path: Path, fail: Callable[[], BaseException], raises: bool
+) -> None:
+    ledger = FileStartLedger(tmp_path)
+    refusing = Core(fail=fail)
+
+    outcome = await ended(_start_in(FormFillSkill(ledger=ledger), refusing))
+    attempt_after = on_disk(tmp_path, "chat-1", "call-1")
+    retried = await start(FormFillSkill(ledger=ledger), Core(), "chat-1", "call-1")
+
+    assert (outcome.exception() is not None) is raises
+    assert attempt_after is None  # the attempt is gone: core said it started nothing
+    assert retried["status"] == "started"  # the same call, approved again, starts
+    assert on_disk(tmp_path, "chat-1", "call-1") == "started"
+
+
+def _connection_reset() -> BaseException:
+    return ConnectionResetError("the connection to core was reset")
+
+
+def _timed_out() -> BaseException:
+    return TimeoutError("core did not answer in time")
+
+
+def _client_failure() -> BaseException:
+    return RuntimeError("Client failed: the stream ended")
+
+
+@pytest.mark.parametrize(
+    "fail",
+    [
+        pytest.param(_connection_reset, id="connection-reset"),
+        pytest.param(_timed_out, id="timeout"),
+        pytest.param(_client_failure, id="no-answer-from-core"),
+    ],
+)
+async def test_an_unknown_outcome_leaves_the_attempt_and_a_replay_starts_nothing(
+    tmp_path: Path, fail: Callable[[], BaseException]
+) -> None:
+    ledger, core = FileStartLedger(tmp_path), Core()
+
+    first = await start(FormFillSkill(ledger=ledger), Core(fail=fail), "chat-1", "call-1")
+    replayed = await start(FormFillSkill(ledger=ledger), core, "chat-1", "call-1")
+
+    assert first["status"] == "failed"  # as the start without a ledger says it
+    assert on_disk(tmp_path, "chat-1", "call-1") == "attempting"
+    assert replayed["status"] == "unknown" and replayed["reason"] == OUTCOME_UNKNOWN
+    assert "check" in replayed["note"]
+    assert core.calls == []  # the replay did not call core
+
+
+async def _start_in(skill: FormFillSkill, core: Any, state: SearchState | None = None) -> dict[str, Any]:
+    with bind_conversation("chat-1"):
+        return await skill.start(state or confirming(), core, approved=True, call_id="call-1")
+
+
+async def test_a_start_cancelled_while_core_answers_leaves_the_attempt(tmp_path: Path) -> None:
+    ledger, core = FileStartLedger(tmp_path), Core()
+    entered, never = asyncio.Event(), asyncio.Event()
+
+    async def hanging(name: str, args: dict[str, Any]) -> Any:
+        entered.set()
+        await never.wait()
+
+    turn = asyncio.ensure_future(_start_in(FormFillSkill(ledger=ledger), hanging))
+    await within(entered.wait())
+    turn.cancel()
+    cancelled = await ended(turn)
+    replayed = await start(FormFillSkill(ledger=ledger), core, "chat-1", "call-1")
+
+    assert cancelled.cancelled()
+    assert replayed["status"] == "unknown" and core.calls == []
+
+
+async def test_a_cancel_right_after_core_answered_still_records_the_start(tmp_path: Path) -> None:
+    """The reviewer's probe: core answered, then the turn is cancelled while the record waits for a busy worker."""
+    ledger, core = FileStartLedger(tmp_path), Core()
+    answered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    busy: list[Awaitable[Any]] = []
+
+    async def answering(name: str, args: dict[str, Any]) -> Any:
+        result = await core(name, args)
+        # Other turns' heavy work holds every worker thread now, so the record has to wait for one.
+        busy.extend(loop.run_in_executor(offload._pool, release.wait) for _ in range(offload.OFFLOAD_THREADS))
+        answered.set()
+        return result
+
+    turn = asyncio.ensure_future(_start_in(FormFillSkill(ledger=ledger), answering))
+    await within(answered.wait())
+    await asyncio.sleep(0.05)  # the start is now waiting for a worker thread to write its record
+    turn.cancel()
+    cancelled = await ended(turn)
+    release.set()
+    await within(asyncio.gather(*busy))
+    await within(_settled(tmp_path))
+    replayed = await start(FormFillSkill(ledger=ledger), core, "chat-1", "call-1")
+
+    assert cancelled.cancelled()
+    assert len(core.created) == 1  # the replay started nothing
+    assert replayed["status"] == "started"  # and the start core answered was recorded, cancel or not
+
+
+async def _settled(root: Path) -> None:
+    while on_disk(root, "chat-1", "call-1") != "started":
+        await asyncio.sleep(0.01)
+
+
+class BrokenLedger:
+    """A ledger kept in memory whose reads, or writes of a record of one status, fail."""
+
+    def __init__(self, *, read: bool = True, failing: str = "") -> None:
+        self.read, self.failing = read, failing
         self.records: dict[tuple[str, str], StartRecord] = {}
 
     async def get(self, conversation: str, call_id: str) -> StartRecord | None:
@@ -129,9 +300,12 @@ class BrokenLedger:
         return self.records.get((conversation, call_id))
 
     async def put(self, conversation: str, call_id: str, made: StartRecord) -> None:
-        if not self.write:
+        if made.status == self.failing:
             raise OSError("the volume is full")
         self.records[(conversation, call_id)] = made
+
+    async def delete(self, conversation: str, call_id: str) -> None:
+        self.records.pop((conversation, call_id), None)
 
 
 async def test_a_ledger_that_cannot_tell_fails_the_start_and_core_is_not_called() -> None:
@@ -140,22 +314,69 @@ async def test_a_ledger_that_cannot_tell_fails_the_start_and_core_is_not_called(
     with bind_conversation("chat-1"), pytest.raises(StartLedgerError):
         await within(FormFillSkill(ledger=BrokenLedger(read=False)).start(state, core, approved=True, call_id="c-1"))
 
-    assert core.created == []
+    assert core.calls == []
     assert state.form_fill is not None and state.form_fill.status == FormPhase.CONFIRMING
 
 
-async def test_a_record_that_fails_after_the_start_still_returns_the_start_and_says_so_loudly() -> None:
+async def test_an_attempt_that_cannot_be_recorded_starts_nothing_and_says_so() -> None:
     core, state = Core(), confirming()
 
     with capture_logs() as logs, bind_conversation("chat-1"):
         told = await within(
-            FormFillSkill(ledger=BrokenLedger(write=False)).start(state, core, approved=True, call_id="call-1")
+            FormFillSkill(ledger=BrokenLedger(failing="attempting")).start(state, core, approved=True, call_id="c-1")
         )
 
-    assert told["status"] == "started" and len(core.created) == 1 and state.form_fill is None
+    assert told["status"] == "failed" and told["reason"] == NOT_RECORDED
+    assert core.calls == []
+    assert state.form_fill is not None and state.form_fill.status == FormPhase.CONFIRMING  # nothing to decide yet
     [error] = [entry for entry in logs if entry["log_level"] == "error"]
-    assert "twice" in error["event"] and error["error"] == "OSError"
+    assert "nothing is started" in error["event"] and error["error"] == "OSError"
+    assert (error["conversation"], error["call"]) == (ledger_digest("chat-1"), ledger_digest("c-1"))
+
+
+async def test_a_start_that_cannot_be_recorded_as_started_returns_it_and_a_replay_is_refused() -> None:
+    core, ledger = Core(), BrokenLedger(failing="started")
+
+    with capture_logs() as logs:
+        told = await start(FormFillSkill(ledger=ledger), core, "chat-1", "call-1")
+    replayed = await start(FormFillSkill(ledger=ledger), core, "chat-1", "call-1")
+
+    assert told["status"] == "started" and len(core.created) == 1  # the process exists: its result goes back
+    [error] = [entry for entry in logs if entry["log_level"] == "error"]
+    assert "refused as unknown" in error["event"] and error["error"] == "OSError"
     assert (error["conversation"], error["call"]) == (ledger_digest("chat-1"), ledger_digest("call-1"))
+    # The attempt is left, so the replay is refused, never started a second time.
+    assert replayed["status"] == "unknown" and len(core.created) == 1
+
+
+async def test_a_record_of_another_workflow_under_the_call_fails_the_start(tmp_path: Path) -> None:
+    ledger, core = FileStartLedger(tmp_path), Core()
+    await start(FormFillSkill(ledger=ledger), core, "chat-1", "call-1", workflow="modify_port")
+
+    with pytest.raises(StartLedgerError, match="another workflow"):
+        await start(FormFillSkill(ledger=ledger), core, "chat-1", "call-1", workflow=WORKFLOW)
+
+    assert len(core.created) == 1
+
+
+WAITING = (ToolCallPart(START_WORKFLOW_TOOL, {}, tool_call_id="call-1"), ApprovalStop(workflow_key=WORKFLOW))
+
+
+async def test_an_approval_is_left_as_it_is_and_the_ledger_is_not_read() -> None:
+    approved = DeferredToolResults(approvals={"call-1": True})
+
+    told = await within(truthful(BrokenLedger(read=False), "chat-1", WAITING, approved, confirming()))
+
+    assert told is approved
+
+
+async def test_a_denial_of_a_call_recorded_for_another_workflow_fails_the_turn(tmp_path: Path) -> None:
+    ledger = FileStartLedger(tmp_path)
+    await within(ledger.put("chat-1", "call-1", StartRecord.attempting("modify_port")))
+    denied = DeferredToolResults(approvals={"call-1": ToolDenied(REJECTED)})
+
+    with pytest.raises(StartLedgerError, match="another workflow"):
+        await within(truthful(ledger, "chat-1", WAITING, denied, confirming()))
 
 
 @pytest.mark.parametrize(
@@ -174,7 +395,7 @@ async def test_a_start_the_ledger_could_not_find_again_is_not_made(
     with pytest.raises(StartLedgerError):
         await start(FormFillSkill(ledger=FileStartLedger(tmp_path)), core, conversation, call_id)
 
-    assert core.created == [] and files(tmp_path) == []
+    assert core.calls == [] and files(tmp_path) == []
 
 
 # --- standalone mode: no ledger, nothing written, nothing changed ---------------------------------------------------
@@ -251,7 +472,8 @@ async def test_the_record_holds_the_result_and_nothing_else(tmp_path: Path) -> N
 
     [written] = files(tmp_path)
     document = json.loads(written.read_bytes())
-    assert set(document) == {"process_id", "result", "recorded_at"}
+    assert set(document) == {"status", "workflow_key", "process_id", "result", "recorded_at"}
+    assert (document["status"], document["workflow_key"]) == ("started", WORKFLOW)
     assert (document["process_id"], document["result"]) == (told["process_id"], told)
 
 
@@ -286,6 +508,40 @@ async def test_a_reader_never_sees_a_record_being_written(tmp_path: Path, monkey
     assert seen_at_sync[0] is False  # the record's own sync: the target did not exist yet
     assert seen_at_sync[-1] is True  # the folder's sync, after the rename
     assert files(tmp_path) == [target]
+
+
+async def test_a_folder_made_for_a_record_is_synced_into_its_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    synced: list[Path] = []
+    monkeypatch.setattr(start_ledger_module, "fsync_directory", synced.append)
+    ledger = FileStartLedger(tmp_path)
+    agent = tmp_path / "orchestrator-agent"
+    conversation = agent / "started" / ledger_digest("chat-1")
+
+    await within(ledger.put("chat-1", "call-1", record()))
+    first = list(synced)
+    synced.clear()
+    await within(ledger.put("chat-1", "call-2", record()))
+
+    # The first record makes three folders, each synced into its parent, and then syncs its own rename.
+    assert first == [tmp_path, agent, agent / "started", conversation]
+    assert synced == [conversation]  # the folders exist now: only the rename is synced
+
+
+async def test_a_record_removed_is_gone_durably_and_removing_none_is_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = FileStartLedger(tmp_path)
+    await within(ledger.put("chat-1", "call-1", StartRecord.attempting(WORKFLOW)))
+    synced: list[Path] = []
+    monkeypatch.setattr(start_ledger_module, "fsync_directory", synced.append)
+
+    await within(ledger.delete("chat-1", "call-1"))
+    await within(ledger.delete("chat-1", "call-1"))
+
+    assert await within(ledger.get("chat-1", "call-1")) is None and files(tmp_path) == []
+    assert synced == [record_file(tmp_path, "chat-1", "call-1").parent]  # once: the second found nothing
 
 
 async def test_a_write_that_fails_leaves_no_record_and_no_temporary_file(

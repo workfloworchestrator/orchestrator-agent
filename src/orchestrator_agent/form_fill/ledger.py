@@ -16,9 +16,16 @@
 The start of a workflow is the one write the agent makes to core. Where a turn's memory can be discarded after the
 turn ran (substrate mode discards it when kagent's task does not settle), the memory may go back to "waiting for the
 person's approval" after core already started the process; approving the start shown again would then start a second
-one. A *start ledger* records each start the moment core answered it, under the conversation and the tool call that
-made it, independent of the memory; the start finds the record when the same call is approved again, and gives the
-model the same result without calling core.
+one. A *start ledger* keeps, under the conversation and the tool call, a record written ahead of the start and apart
+from the memory:
+
+- before ``create_workflow`` is called, an ``attempting`` record (the start is not made without it);
+- once core answered with a process, a ``started`` record with the result the model was told;
+- once core answered that it started nothing, no record (the same call may start again).
+
+The same call approved again finds the record: ``started`` gives the model the same result, ``attempting`` (core's
+answer never arrived: a crash, a cancel, a lost connection) says the outcome is unknown and starts nothing. Neither
+calls core. A rejection of a call with a record says the start was made, or may have been (``form_fill.start``).
 
 This module is the neutral part: the record, the protocol a ledger implements, and the conversation the running turn
 belongs to (``bind_conversation``, bound by ``turn.run_turn``). The skill takes no ledger by default (standalone
@@ -31,20 +38,40 @@ import contextvars
 import hashlib
 from collections.abc import Generator
 from contextlib import contextmanager
-from datetime import datetime
-from typing import Any, Protocol
+from datetime import UTC, datetime
+from typing import Any, Final, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict
 
+ATTEMPTING: Final = "attempting"
+STARTED: Final = "started"
+
 
 class StartRecord(BaseModel):
-    """A start core answered: what a replay needs, and nothing else (no token, no value the result does not hold)."""
+    """A start being made or made: what a replay needs, and nothing else (no token, no value the result does not hold)."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    process_id: str | None  # the process core started; None when its answer had no process id
-    result: dict[str, Any]  # exactly what the start returned to the model
+    status: Literal["attempting", "started"]
+    workflow_key: str  # the workflow the call starts: a replay of another workflow under this call is an error
+    process_id: str | None = None  # the process core started; None while attempting, or when core's answer had none
+    result: dict[str, Any] | None = None  # exactly what the start returned to the model, once started
     recorded_at: datetime
+
+    @classmethod
+    def attempting(cls, workflow_key: str) -> StartRecord:
+        return cls(status=ATTEMPTING, workflow_key=workflow_key, recorded_at=datetime.now(UTC))
+
+    @classmethod
+    def started(cls, workflow_key: str, result: dict[str, Any]) -> StartRecord:
+        process = result.get("process_id")
+        return cls(
+            status=STARTED,
+            workflow_key=workflow_key,
+            process_id=str(process) if process is not None else None,
+            result=result,
+            recorded_at=datetime.now(UTC),
+        )
 
 
 class StartLedger(Protocol):
@@ -55,12 +82,23 @@ class StartLedger(Protocol):
         ...
 
     async def put(self, conversation: str, call_id: str, record: StartRecord) -> None:
-        """Record the start this call made, durably, before the start returns."""
+        """Record the start this call is making or made, durably, before the start goes on."""
+        ...
+
+    async def delete(self, conversation: str, call_id: str) -> None:
+        """Forget the call's record, durably: core answered that it started nothing. No record: nothing to do."""
         ...
 
 
 class StartLedgerError(Exception):
     """The ledger cannot tell whether a start was made already: the start is not made, and the turn fails."""
+
+
+def checked(record: StartRecord | None, workflow_key: str) -> StartRecord | None:
+    """The record, when it is one of this workflow; a record of another workflow under the same call is an error."""
+    if record is not None and record.workflow_key != workflow_key:
+        raise StartLedgerError("the start record of this tool call names another workflow: nothing is started")
+    return record
 
 
 def ledger_digest(value: str) -> str:
@@ -87,10 +125,13 @@ def bound_conversation() -> str | None:
 
 
 __all__ = [
+    "ATTEMPTING",
+    "STARTED",
     "StartLedger",
     "StartLedgerError",
     "StartRecord",
     "bind_conversation",
     "bound_conversation",
+    "checked",
     "ledger_digest",
 ]

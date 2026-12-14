@@ -138,8 +138,10 @@ async def build_agent_executor(bootstrap: "Bootstrap") -> AgentExecutor:
     from orchestrator_agent.substrate.state_store import FileStateBackend
 
     model = agent_settings.create_model()
-    # A turn's memory can be discarded after its start ran: the ledger keeps a replayed approval from starting twice.
-    form_fill = build_form_fill_skill(ledger=FileStartLedger(agent_settings.SUBSTRATE_DATA_DIR))
+    # A turn's memory can be discarded after its start ran: the ledger keeps a replayed approval from starting twice,
+    # and a rejection of a start made already from saying nothing was started.
+    start_ledger = FileStartLedger(agent_settings.SUBSTRATE_DATA_DIR)
+    form_fill = build_form_fill_skill(ledger=start_ledger)
     agent = build_agent(model, form_fill=form_fill, model_settings=agent_settings.create_model_settings())
     forbid_service_token_for_runs()
     core_toolset = build_core_toolset()
@@ -152,6 +154,7 @@ async def build_agent_executor(bootstrap: "Bootstrap") -> AgentExecutor:
         turns=SingleSessionTurns(),
         commit_before_settle=True,
         token_reader=person_token,
+        start_ledger=start_ledger,
     )
 
 

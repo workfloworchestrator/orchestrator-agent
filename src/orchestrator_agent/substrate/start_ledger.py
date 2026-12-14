@@ -11,21 +11,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The workflows the agent started, as files on the durable ``/data`` volume (substrate mode's start ledger).
+"""The workflows the agent starts, as files on the durable ``/data`` volume (substrate mode's start ledger).
 
 A turn whose kagent task does not settle keeps no memory (``task_store``'s ``ON_UNSETTLED`` rollback), also when it
 already started a workflow in core: the memory is back at "waiting for approval", and the start is shown again. This
-ledger is what keeps that second approval from starting a second process (``form_fill.ledger``). It is written the
-moment core answered the start, before the start returns, and it is not part of the turn's memory: no rollback touches
-it.
+ledger is what keeps that second approval from starting a second process (``form_fill.ledger``). Its record is written
+ahead, before ``create_workflow`` is called (``attempting``), and replaced once core answered (``started``, or removed
+when core started nothing); it is not part of the turn's memory, so no rollback touches it.
 
-One file per started workflow: ``<root>/orchestrator-agent/started/<sha256 of the conversation>/<sha256 of the tool
-call id>.json``, holding the ``StartRecord`` (the process id, the result the model was told, when). The hashes are the
-whole names, so an id can neither leave the folder nor share a file with another. Directories are ``0700`` and files
-``0600``, set explicitly whatever the umask. A file is written to a temporary file beside it, synced, renamed over the
-target and the directory synced, so a reader sees the whole record or none; a temporary file a crash left behind is
-never read. Nothing is logged but the hashes. The files are never removed: a restored or forked volume brings back the
-ledger together with the memory it belongs to. The file operations block, so they run off the event loop.
+One file per start: ``<root>/orchestrator-agent/started/<sha256 of the conversation>/<sha256 of the tool call
+id>.json``, holding the ``StartRecord`` (its status, the workflow, the process id and the result the model was told,
+when). The hashes are the whole names, so an id can neither leave the folder nor share a file with another.
+Directories are ``0700`` and files ``0600``, set explicitly whatever the umask; a directory made for the first time is
+synced into its parent. A file is written to a temporary file beside it, synced, renamed over the target and the
+directory synced, so a reader sees the whole record or none; a temporary file a crash left behind is never read.
+Nothing is logged but the hashes. The files of started workflows are never removed: a restored or forked volume brings
+back the ledger together with the memory it belongs to. The file operations block, so they run off the event loop.
 """
 
 from __future__ import annotations
@@ -39,13 +40,12 @@ from pydantic import ValidationError
 
 from orchestrator_agent.form_fill.ledger import StartLedgerError, StartRecord, ledger_digest
 from orchestrator_agent.offload import off_loop
-from orchestrator_agent.substrate.state_store import _fsync_directory, _make_private
+from orchestrator_agent.substrate.files import PRIVATE_FILE, fsync_directory, make_private
 
 __all__ = ["FileStartLedger"]
 
 logger = structlog.get_logger(__name__)
 
-_PRIVATE_FILE = 0o600
 _TEMPORARY = ".tmp-"
 
 
@@ -69,6 +69,10 @@ class FileStartLedger:
         """Record the start, durably: once this returns, the record survives a crash and a restore of the volume."""
         await off_loop(self._write, ledger_digest(conversation), ledger_digest(call_id), record)
 
+    async def delete(self, conversation: str, call_id: str) -> None:
+        """Remove the call's record, durably; none: nothing to do."""
+        await off_loop(self._delete, ledger_digest(conversation), ledger_digest(call_id))
+
     def _target(self, conversation: str, call: str) -> Path:
         return self._folder / conversation / f"{call}.json"
 
@@ -90,14 +94,14 @@ class FileStartLedger:
 
     def _write(self, conversation: str, call: str, record: StartRecord) -> None:
         target = self._target(conversation, call)
-        _make_private(self._agent_folder)
-        _make_private(self._folder)
-        _make_private(target.parent)
+        made = [folder for folder in (self._agent_folder, self._folder, target.parent) if make_private(folder)]
+        for folder in made:  # a folder made now is an entry of its parent: synced as a file's rename is
+            fsync_directory(folder.parent)
         temporary = target.with_name(f"{target.name}{_TEMPORARY}{uuid4().hex}")
         try:
-            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, _PRIVATE_FILE)
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, PRIVATE_FILE)
             with os.fdopen(descriptor, "wb") as written:
-                os.fchmod(written.fileno(), _PRIVATE_FILE)  # the umask may have taken bits off
+                os.fchmod(written.fileno(), PRIVATE_FILE)  # the umask may have taken bits off
                 written.write(record.model_dump_json().encode("utf-8"))
                 written.flush()
                 os.fsync(written.fileno())
@@ -105,5 +109,14 @@ class FileStartLedger:
         except Exception:
             temporary.unlink(missing_ok=True)
             raise
-        _fsync_directory(target.parent)
-        logger.info("A started workflow is recorded", conversation=conversation, call=call)
+        fsync_directory(target.parent)
+        logger.info("A start is recorded", record=record.status, conversation=conversation, call=call)
+
+    def _delete(self, conversation: str, call: str) -> None:
+        target = self._target(conversation, call)
+        try:
+            target.unlink()
+        except FileNotFoundError:
+            return
+        fsync_directory(target.parent)
+        logger.info("A start's record is removed: core started nothing", conversation=conversation, call=call)

@@ -50,6 +50,7 @@ from orchestrator_agent import app as app_module
 from orchestrator_agent import mcp_client
 from orchestrator_agent.adapters.a2a.adapter import NO_PERSON_TOKEN_MESSAGE, WFOAgentExecutor
 from orchestrator_agent.adapters.a2a.kagent import HITL_EXTENSION_URI
+from orchestrator_agent.form_fill.ledger import StartLedger
 from orchestrator_agent.form_fill.start import pending_start, question
 from orchestrator_agent.mcp_client import NoPersonTokenError
 from orchestrator_agent.persistence import (
@@ -291,32 +292,39 @@ def identity(tmp_path: Path) -> Path:
     return path
 
 
-def substrate_executor(agent: Any, backend: FileStateBackend) -> WFOAgentExecutor:
-    """The executor as ``build_agent_executor`` makes it."""
+def substrate_executor(
+    agent: Any, backend: FileStateBackend, start_ledger: StartLedger | None = None
+) -> WFOAgentExecutor:
+    """The executor as ``build_agent_executor`` makes it (with the skill's ``start_ledger`` when it has one)."""
     return WFOAgentExecutor(
         agent,
         state=backend,
         turns=SingleSessionTurns(),
         commit_before_settle=True,
         token_reader=person_token,
+        start_ledger=start_ledger,
     )
 
 
 @pytest.fixture
 def serve(data_dir: Path, identity: Path) -> Callable[..., Any]:
-    """Serve ``agent`` as the substrate runtime would; on ``controller`` when given, else on a fresh fake one."""
+    """Serve ``agent`` as the substrate runtime would; on ``controller`` when given, else on a fresh fake one.
+
+    ``start_ledger`` is the agent's form-fill skill's, which ``build_agent_executor`` gives the executor too.
+    """
 
     @asynccontextmanager
     async def serving(
         agent: Any,
         faults: Faults | None = None,
         controller: tuple[ControllerClient, FakeTaskStoreService] | None = None,
+        start_ledger: StartLedger | None = None,
     ) -> AsyncIterator[Served]:
         async with nullcontext(controller) if controller is not None else fake_controller() as (client, fake):
             recorded = faults or Faults(rpc_calls=fake.calls)
             store = KAgentTaskStore(client, identity)
             handler = SubstrateRequestHandler(
-                agent_executor=substrate_executor(agent, RecordedBackend(data_dir, recorded)),
+                agent_executor=substrate_executor(agent, RecordedBackend(data_dir, recorded), start_ledger),
                 task_store=store,
                 agent_card=CARD,
                 extended_agent_card=CARD,

@@ -47,6 +47,7 @@ from pydantic import ValidationError
 from orchestrator_agent.offload import off_loop
 from orchestrator_agent.persistence import StatePersistence, StoredThread, snapshot_data
 from orchestrator_agent.state import SearchState
+from orchestrator_agent.substrate.files import PRIVATE_FILE, fsync_directory, make_private
 
 __all__ = ["AGENT_TYPE", "FileStateBackend", "FileStatePersistence"]
 
@@ -55,8 +56,6 @@ logger = structlog.get_logger(__name__)
 # The route that wrote the state, as a thread the A2A adapter saved (the only route of substrate mode).
 AGENT_TYPE = "a2a"
 _STAGED = ".staged-"
-_PRIVATE_DIRECTORY = 0o700
-_PRIVATE_FILE = 0o600
 
 
 def conversation_digest(conversation: str) -> str:
@@ -109,23 +108,6 @@ def _updated_at(document: dict[str, Any]) -> datetime:
     except ValueError as error:
         raise _UnreadableError("updated_at is not a timestamp") from error
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
-
-
-def _make_private(directory: Path) -> None:
-    """Create the directory for the runtime alone (it holds conversations); one that exists is left as it is."""
-    try:
-        directory.mkdir(mode=_PRIVATE_DIRECTORY)
-    except FileExistsError:
-        return
-    directory.chmod(_PRIVATE_DIRECTORY)  # the umask may have taken bits off; the mode is the one asked for
-
-
-def _fsync_directory(directory: Path) -> None:
-    descriptor = os.open(directory, os.O_RDONLY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
 
 
 def _quarantine(target: Path) -> Path:
@@ -213,11 +195,11 @@ class FileStatePersistence:
         return list(self._folder.glob(f"{self._digest}{_STAGED}*"))
 
     def _stage(self, document: dict[str, Any]) -> None:
-        _make_private(self._folder.parent)
-        _make_private(self._folder)
+        make_private(self._folder.parent)
+        make_private(self._folder)
         for leftover in self._stale():  # one active turn per session: whatever is staged is a crash's leftover
             leftover.unlink(missing_ok=True)
-        descriptor = os.open(self._staged, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, _PRIVATE_FILE)
+        descriptor = os.open(self._staged, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, PRIVATE_FILE)
         with os.fdopen(descriptor, "wb") as staged:
             staged.write(json.dumps(document).encode("utf-8"))
             staged.flush()
@@ -225,7 +207,7 @@ class FileStatePersistence:
 
     def _publish(self) -> None:
         os.replace(self._staged, self._target)
-        _fsync_directory(self._folder)
+        fsync_directory(self._folder)
 
     def _discard(self) -> None:
         with contextlib.suppress(FileNotFoundError):

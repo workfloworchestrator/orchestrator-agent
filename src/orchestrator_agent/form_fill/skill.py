@@ -24,12 +24,12 @@ searched field's value that its options tool did not offer.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from dataclasses import field as dc_field
-from datetime import UTC, datetime
 from typing import Any
 
 import structlog
@@ -42,10 +42,12 @@ from pydantic_forms.core import FormFieldError
 
 from orchestrator_agent.form_fill import session as fs
 from orchestrator_agent.form_fill.ledger import (
+    STARTED,
     StartLedger,
     StartLedgerError,
     StartRecord,
     bound_conversation,
+    checked,
     ledger_digest,
 )
 from orchestrator_agent.form_fill.model import fields_of, options_of
@@ -73,6 +75,18 @@ _LedgerKey = tuple[StartLedger, str, str]  # where a start is recorded: the ledg
 MAX_FOUND = 50  # options a search answers with; a list that fits comes whole, for the model to pick from
 COMPLETE_NOTE = "Every page is accepted. Call start_workflow now: it asks the person to approve the start."
 CANNOT_APPROVE = "this client cannot approve a start, so nothing was started"
+# What the model is told when the approved start was attempted before and core's answer never arrived.
+OUTCOME_UNKNOWN = (
+    "This start was attempted before, and whether the orchestrator started the workflow is unknown; nothing was "
+    "started now. The form is closed."
+)
+OUTCOME_UNKNOWN_NOTE = (
+    "Tell the person to check the workflow's processes in the orchestrator before asking to start it again; do not "
+    "offer to start it until they have."
+)
+# What the model is told when the start could not be recorded ahead (substrate mode): it was not made.
+NOT_RECORDED = "The start could not be recorded, so it was not made: nothing was started."
+NOT_RECORDED_NOTE = "Tell the person; the form is still complete, so they may approve the start again later."
 
 
 @dataclass
@@ -256,11 +270,8 @@ class FormFillSkill:
         person's token reached the agent (``is_no_person_token``; only once ``forbid_service_token_for_runs`` was
         called) sent nothing to core: it is raised, so the run fails and the form stays as it was.
 
-        With a ``ledger`` (substrate mode), an approved start that core answered is recorded under the conversation
-        and ``call_id`` before it returns, and the same call approved again gets that result back without a second
-        start (``form_fill.ledger``). When the ledger cannot tell, nothing is started and ``StartLedgerError`` fails
-        the run; when only the record fails, the start's result still goes back (core started it) and the failure is
-        logged.
+        With a ``ledger`` (substrate mode) the start is recorded ahead (``_start_recorded``), so the same call
+        approved again, after the turn that made it was rolled back, does not start a second process.
         """
         session = state.form_fill
         if session is None or session.status != FormPhase.CONFIRMING:
@@ -272,11 +283,8 @@ class FormFillSkill:
             return {"status": "prepared", "reason": CANNOT_APPROVE, **prepared}
         if not approved:
             raise ApprovalRequired(metadata=approval(session).model_dump(mode="json"))
-        key = self._ledger_key(call_id)
-        if key is not None and (made := await _made(*key)) is not None:
-            fs.close(session)
-            state.form_fill = None
-            return made
+        if (key := self._ledger_key(call_id)) is not None:
+            return await self._start_recorded(state, session, call_tool, key)
         args = {WORKFLOW_KEY_PARAM: session.workflow_key, JSON_DATA_PARAM: session.page_inputs}
         try:
             result = await call_tool(CREATE_WORKFLOW_TOOL, args)
@@ -293,9 +301,51 @@ class FormFillSkill:
             return {"status": "failed", "reason": str(exc) or type(exc).__name__}
         fs.close(session)
         state.form_fill = None
+        return _started(result, session.workflow_key)
+
+    async def _start_recorded(
+        self, state: SearchState, session: FormFillSession, call_tool: CallTool, key: _LedgerKey
+    ) -> dict[str, Any]:
+        """The approved start with its record written ahead (``form_fill.ledger``); what the model is told.
+
+        The call's record decides first: ``started`` gives the model what it was told then, ``attempting`` says the
+        outcome is unknown, and neither calls core. A record that cannot be read, or names another workflow, fails the
+        run (``StartLedgerError``). Without a record, ``attempting`` is written before ``create_workflow`` is called;
+        when it cannot be written nothing is started. Core's answer settles it: a process makes it ``started``, a
+        refusal by core removes it (the same call may start again), and a failure that is no answer from core (a
+        lost connection, a timeout, a cancellation) leaves it, so a replay says the outcome is unknown.
+        """
+        ledger, conversation, call_id = key
+        made = checked(await ledger.get(conversation, call_id), session.workflow_key)
+        if made is not None:
+            _close(state, session)
+            return _replayed(made, conversation, call_id)
+        try:
+            await ledger.put(conversation, call_id, StartRecord.attempting(session.workflow_key))
+        except Exception as exc:  # noqa: BLE001 - a start that could not be recorded ahead is not made
+            _log_ledger_error("the start could not be recorded ahead; nothing is started", conversation, call_id, exc)
+            return {"status": "failed", "reason": NOT_RECORDED, "note": NOT_RECORDED_NOTE}
+        args = {WORKFLOW_KEY_PARAM: session.workflow_key, JSON_DATA_PARAM: session.page_inputs}
+        try:
+            result = await call_tool(CREATE_WORKFLOW_TOOL, args)
+        except asyncio.CancelledError:  # no answer from core: the record stays ``attempting``, the outcome unknown
+            raise
+        except Exception as exc:
+            answered = is_no_person_token(exc) or isinstance(exc, ModelRetry)  # nothing sent, or core refused it
+            if answered:
+                await _forget(ledger, conversation, call_id)
+            if is_no_person_token(exc):  # nothing reached core: the run fails, as every call without the person does
+                raise
+            if isinstance(exc, ModelRetry):  # core refused: if that is its verdict on a page, that page is open again
+                verdict = await page_of(call_tool, session.workflow_key, session.page_inputs)
+                if verdict.status == "rejected":
+                    return self._refused(session, verdict)
+            logger.exception("Form-fill: create_workflow failed", workflow=session.workflow_key)
+            _close(state, session)
+            return {"status": "failed", "reason": str(exc) or type(exc).__name__}
+        _close(state, session)
         started = _started(result, session.workflow_key)
-        if key is not None:
-            await _record(*key, started)
+        await _record_started(ledger, conversation, call_id, StartRecord.started(session.workflow_key, started))
         return started
 
     def _ledger_key(self, call_id: str | None) -> _LedgerKey | None:
@@ -317,31 +367,66 @@ class FormFillSkill:
         return _rejected(page, verdict.errors, [])
 
 
-async def _made(ledger: StartLedger, conversation: str, call_id: str) -> dict[str, Any] | None:
-    """What the model was told when this call started the workflow already; None when it started none."""
-    record = await ledger.get(conversation, call_id)  # when the ledger cannot tell, this raises: nothing is started
-    if record is None:
-        return None
+# The updates of a started record that a cancellation of their turn left running (``_record_started``).
+_RECORDING: set[asyncio.Future[None]] = set()
+
+
+def _close(state: SearchState, session: FormFillSession) -> None:
+    fs.close(session)
+    state.form_fill = None
+
+
+def _replayed(record: StartRecord, conversation: str, call_id: str) -> dict[str, Any]:
+    """What the model is told when the call it approved again has a record: the start's result, or that it is unknown."""
     logger.warning(
-        "Form-fill: this approved start was made already; its result is given again and nothing is started",
+        "Form-fill: this approved start has a record already; nothing is started",
+        record=record.status,
         conversation=ledger_digest(conversation),
         call=ledger_digest(call_id),
     )
-    return dict(record.result)
+    if record.status == STARTED:
+        return dict(record.result or {"status": "started", "process_id": record.process_id})
+    return {"status": "unknown", "reason": OUTCOME_UNKNOWN, "note": OUTCOME_UNKNOWN_NOTE}
 
 
-async def _record(ledger: StartLedger, conversation: str, call_id: str, started: dict[str, Any]) -> None:
-    """Record the start core answered; a failure is logged, never raised (the process exists either way)."""
-    record = StartRecord(process_id=started.get("process_id"), result=started, recorded_at=datetime.now(UTC))
+async def _forget(ledger: StartLedger, conversation: str, call_id: str) -> None:
+    """Remove the attempt core answered with no process; a failure leaves it (a replay then says: unknown)."""
     try:
-        await ledger.put(conversation, call_id, record)
-    except Exception as exc:  # noqa: BLE001 - core started the process: its result goes back whatever the record did
-        logger.error(
-            "Form-fill: the started workflow could not be recorded; approving this start again would start it twice",
-            conversation=ledger_digest(conversation),
-            call=ledger_digest(call_id),
-            error=type(exc).__name__,
-        )
+        await ledger.delete(conversation, call_id)
+    except Exception as exc:  # noqa: BLE001 - core started nothing: a leftover attempt only refuses a replay
+        _log_ledger_error("the attempt core refused could not be removed", conversation, call_id, exc)
+
+
+async def _record_started(ledger: StartLedger, conversation: str, call_id: str, record: StartRecord) -> None:
+    """Record the start core answered, shielded: a cancellation of the turn now does not stop the record.
+
+    The cancellation goes on at once (the record may wait for a busy worker thread); the record is written after it.
+    """
+
+    async def put() -> None:
+        try:
+            await ledger.put(conversation, call_id, record)
+        except Exception as exc:  # noqa: BLE001 - core started the process: its result goes back whatever the record did
+            _log_ledger_error(
+                "the started workflow could not be recorded; a replay of this start will be refused as unknown",
+                conversation,
+                call_id,
+                exc,
+            )
+
+    update = asyncio.ensure_future(put())
+    _RECORDING.add(update)
+    update.add_done_callback(_RECORDING.discard)
+    await asyncio.shield(update)
+
+
+def _log_ledger_error(what: str, conversation: str, call_id: str, error: Exception) -> None:
+    logger.error(
+        f"Form-fill: {what}",
+        conversation=ledger_digest(conversation),
+        call=ledger_digest(call_id),
+        error=type(error).__name__,
+    )
 
 
 def _started(result: Any, workflow: str) -> dict[str, Any]:
