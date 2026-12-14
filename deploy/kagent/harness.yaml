@@ -49,13 +49,16 @@ spec:
       value: http://REPLACE_WITH_CORE_HOST:8080/mcp
     # - name: WFO_CORE_API_URL
     #   value: http://REPLACE_WITH_CORE_HOST:8080
-    # The language model, in provider:model format. How its key reaches the Actor is open (item 1 above).
+    # The language model, in provider:model format: the agent's default, which the eval measures. How its key reaches
+    # the Actor is open (item 1 above).
     - name: AGENT_MODEL
-      value: openai:gpt-4o
+      value: openai:gpt-6.1-terra
     # - name: AGENT_API_BASE
     #   value: https://REPLACE_WITH_LLM_HOST/v1
+    # Replaces the default settings, which turn the OpenAI model's reasoning off (with it on, Chat Completions refuses
+    # function tools): keep that key when setting others.
     # - name: AGENT_MODEL_SETTINGS
-    #   value: '{"temperature": 0.2}'
+    #   value: '{"openai_reasoning_effort": "none", "temperature": 0.2}'
     # - name: AGENT_DOMAIN_CONTEXT
     #   value: Circuit codes look like IS#### and map to the imsCircuitId field.
     # Turns off the client-credentials service token, so no client secret is needed. Runs always use the person's

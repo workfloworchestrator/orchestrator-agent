@@ -26,7 +26,10 @@ In this mode the agent:
   answers without a database. Kagent's control plane, not the agent, holds the A2A tasks.
 - keeps each conversation's memory in files under `SUBSTRATE_DATA_DIR` (`/data` by default), so a checkpoint restore
   or a fork brings back exactly the memory of that moment.
-- reuses the rest of the agent unchanged: the planner, the skills, the tools and the workflow form fill.
+- reuses the rest of the agent unchanged: the planner, the skills, the tools and the workflow form fill. The start of
+  a workflow needs a person's approval as in standalone mode: a caller that activates kagent's HITL extension gets the
+  start as an `input-required` pause and answers it on the same task (see
+  [Workflow approval](#workflow-approval)).
 - keeps configuring itself from its own [settings](../reference/configuration.md). The prompt, model and tools are
   not driven by the Agent's template.
 
@@ -126,21 +129,38 @@ Whether `/data` is mounted and snapshotted for a BYO workload is **not confirmed
 
 Core sees the person who asked, as in standalone mode, and in substrate mode **never the service**. The agent takes
 the person's bearer token from the request (see [below](#what-is-not-known-yet) for where) and forwards it to Core's
-MCP server and to the form-option and export fetches. With no token, or a blank or malformed one, the task fails with
+MCP server (the tools and the workflow form fill, its option search included) and to Core's GraphQL API. With no
+token, or a blank or malformed one, the task fails with
 
 ```text
 No person's token reached the agent; Core is not called as the service.
 ```
 
 and nothing is sent to Core. Standalone mode falls back to the service account's token in that case; substrate mode
-does not. The one call made without a person is the check of Core's tool list at startup.
+does not. The one call made without a person is the check of Core's tool list at startup. The token is checked before
+anything else of the request: a message that answers a waiting approval without a token fails the same way, and the
+approval waits on.
+
+## Workflow approval
+
+A form is filled in the conversation, as in standalone mode; its start is `start_workflow`, which stops the run until
+the person approved it. Over A2A that is kagent's HITL extension (`https://kagent.dev/extensions/hitl/v1`): for a call
+that activates it, the task ends the turn in `input-required` with a `tool_approval_request`, and the message that
+answers it on the same task carries the `tool_approval_response`. A caller that does not activate the extension can
+have a form prepared, not started.
+
+- The paused turn's memory, with the form and the start call that waits, is written before kagent is told the pause
+  has settled, like any other turn's; the answer, a new turn on the same task, starts from it.
+- A message on the paused task that carries no decision shows the waiting start again and runs nothing; its memory is
+  left as it was.
+- Whether kagent's gateway activates the extension on the sends of a Session is **not confirmed** yet. Without it a
+  form is prepared, not started.
 
 ## Known limitations
 
 - **No tracing and no watchdog.** The Langfuse and OpenTelemetry tracing and the event-loop watchdog are set up by the
   standalone lifespan; substrate mode does not set them up, whatever `LANGFUSE_ENABLED`, `OTEL_ENABLED` and
   `EVENT_LOOP_STALL_SECONDS` say. With `LANGFUSE_ENABLED` or `OTEL_ENABLED` set, startup logs one warning saying so.
-- **The form-fill HTTP client is not closed at shutdown.**
 - **One active turn per Session.** A turn holds the Session from the moment its send is admitted until kagent has
   settled it, after its memory was written; a send in that time, including one arriving at the same instant as the
   turn's own, is refused with `session already has active work`. Nothing is stored for the refused send, so the

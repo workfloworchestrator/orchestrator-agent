@@ -3,6 +3,13 @@
 **Date:** 2026-12-10
 **Status:** Approved (2026-12-10)
 
+> **Note (rebased onto #120, 2026-12-14):** the earlier human-in-the-loop transports (`adapters/hitl.py`,
+> `KagentHitl`) were replaced on `main` by pydantic-ai's tool approval: the start of a workflow is the
+> `start_workflow` tool, and over A2A `adapters/a2a/kagent.py` turns the run that stops on it into an
+> `input-required` pause and reads the decision on the same task. Where this design says `KagentHitl`, read that
+> approval; the substrate executor reuses it as is, and the invariants below (commit after the boundary
+> `UpdateTask`, before `SettleTask`, for completed and input-required boundaries alike) hold for it.
+
 ## Intent
 
 kagent 1.0 runs agents as **Sessions**: each Session is one **Actor** on a **WorkerPool** (Substrate), with a durable
