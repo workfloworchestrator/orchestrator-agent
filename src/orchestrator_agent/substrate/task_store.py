@@ -200,7 +200,7 @@ class TurnReservation:
       is under way, whose boundary releases it;
     - the request handler, when the request ended before the executor took the turn (an error before any producer
       started, a refused follow-up, a client gone during setup), and when the handler is closed;
-    - the handler of a cancel of the turn's task, when that cancel ended;
+    - the handler of a cancel of the turn's task, when that cancel ended before the store took a boundary of the turn;
     - a drain that aborted the turns still going, :data:`ABORT_GRACE_SECONDS` later at the latest.
 
     A release is idempotent and acts only while this reservation is the one held, so a late release never frees the

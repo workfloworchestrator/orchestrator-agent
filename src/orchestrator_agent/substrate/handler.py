@@ -122,9 +122,12 @@ class SubstrateRequestHandler(DefaultRequestHandlerV2):
             raise
         finally:
             end_activity()
-            # The cancel's boundary releases the turn it ends; should that boundary never have been saved, the cancel
-            # is over all the same.
-            if (reservation := self.store.reservation_for(params.id)) is not None and reservation.cancelling:
+            # The cancel's boundary releases the turn it ends; should no boundary of the turn have reached the store,
+            # the cancel is over all the same. Once the store took one, the store releases the turn when that settle
+            # ends: a cancel that ended early (its caller gone, or the agent's cancel raised) must not free the session
+            # while the turn's memory is still being committed.
+            reservation = self.store.reservation_for(params.id)
+            if reservation is not None and reservation.cancelling and reservation.settling is None:
                 reservation.release()
         _raise_if_a_save_failed(context)
         return result

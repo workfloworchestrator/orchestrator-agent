@@ -103,7 +103,7 @@ def _drain_aborted_event(context: RequestContext) -> a2a_pb2.TaskStatusUpdateEve
 
 
 async def _until_closed(events: EventQueue) -> None:
-    """Return once the SDK closed ``events``: its consumer is gone, and drops whatever is enqueued since or still queued.
+    """Return once the SDK closed ``events``: its consumer is gone, and drops whatever is still queued or enqueued.
 
     It taps the queue for that; the SDK's queue swallows an event enqueued after it closed, so nothing else says so.
     """
@@ -167,7 +167,7 @@ class _BoundaryQueue(EventQueue):
             raise InternalError("runtime emitted an event after its final boundary")
         match event:
             case a2a_pb2.Task() if event.status.state in BOUNDARY_STATES:
-                # The SDK ignores a Task for a task it has, and the turn's task exists by now: its status is the boundary.
+                # The SDK ignores a Task for a task it has, and the turn's task exists by now: its status is the end.
                 self._hold_back(
                     a2a_pb2.TaskStatusUpdateEvent(task_id=event.id, context_id=event.context_id, status=event.status)
                 )

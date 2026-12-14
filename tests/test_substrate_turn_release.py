@@ -52,6 +52,7 @@ from tests.substrate_fakes import (
     fake_controller,
     send_request,
     status,
+    until,
     within,
     yield_to_the_loop,
 )
@@ -138,6 +139,9 @@ class Memory:
     root: Path
     hooks: list[str] = field(default_factory=list)
     fail_commit: bool = False
+    # When set, a commit announces itself on ``committing`` and waits for it before it writes.
+    commit_gate: asyncio.Event | None = None
+    committing: asyncio.Event = field(default_factory=asyncio.Event)
 
     @property
     def state_file(self) -> Path:
@@ -161,6 +165,9 @@ class Memory:
 
         async def commit() -> None:
             self.hooks.append("commit")
+            self.committing.set()
+            if self.commit_gate is not None:
+                await self.commit_gate.wait()
             if self.fail_commit:
                 raise OSError("the volume is gone")
             await persistence.commit()
@@ -180,7 +187,7 @@ async def memory(tmp_path: Path) -> Memory:
     return memory
 
 
-# --- every way a turn can end ------------------------------------------------------------------------------------------
+# --- every way a turn can end -----------------------------------------------------------------------------------------
 
 
 @dataclass
@@ -197,8 +204,8 @@ class Turn:
 async def ended(sending: Awaitable[Any]) -> asyncio.Future[Any]:
     """The send, once it has ended; fails the test when it has not within the bound.
 
-    Not :func:`within`: the SDK's subscription swallows the cancellation a timeout sends, so a send that never ends would
-    return whatever the task holds by then instead of failing.
+    Not :func:`within`: the SDK's subscription swallows the cancellation a timeout sends, so a send that never ended
+    would return whatever the task holds by then instead of failing.
     """
     future = asyncio.ensure_future(sending)
     done, _ = await asyncio.wait({future}, timeout=TIMEOUT)
@@ -517,7 +524,7 @@ async def test_every_way_a_turn_can_end_frees_the_session_and_commits_only_a_set
     assert memory.staged() == []
 
 
-# --- only the boundary the run published commits its work ----------------------------------------------------------------
+# --- only the boundary the run published commits its work -------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -557,7 +564,7 @@ async def test_the_store_commits_only_the_boundary_the_run_published(
     assert fake.calls[-1] == ("SettleTask", "task-1", fake.tasks["task-1"][1])
 
 
-# --- the reservation still holds the session until the store took the turn ----------------------------------------------
+# --- the reservation still holds the session until the store took the turn --------------------------------------------
 
 
 async def test_a_send_while_the_published_boundary_waits_for_the_store_is_refused_and_the_turn_commits(
@@ -662,7 +669,147 @@ async def test_a_turn_let_go_while_its_boundary_waits_admits_the_next_send_at_on
     assert memory.hooks == ["discard"] and memory.staged() == []
 
 
-# --- (L2) a resent follow-up queued behind its twin whose client left ---------------------------------------------------
+# --- a cancel that ends early never frees a turn the store is still settling ------------------------------------------
+
+
+Hold = tuple[asyncio.Event, Callable[[], Awaitable[object]]]
+
+
+def the_commit_is_running(turn: Turn) -> Hold:
+    """Hold the turn's ``BEFORE_SETTLE`` commit: the store took the boundary and is writing the turn's memory."""
+    turn.memory.commit_gate = asyncio.Event()
+    return turn.memory.commit_gate, turn.memory.committing.wait
+
+
+def settle_task_is_in_flight(turn: Turn) -> Hold:
+    """Hold the turn's ``SettleTask``: its memory is written, kagent has not published the turn yet."""
+    first: list[str] = []
+
+    def the_turns(request: Any) -> bool:
+        first[:] = first or [request.task_id]
+        return bool(request.task_id == first[0])
+
+    release = turn.fake.hold("SettleTask", the_turns)
+    return release, lambda: turn.fake.wait_for_call(lambda call: call[0] == "SettleTask")
+
+
+async def raising_cancel(context: RequestContext, events: EventQueue) -> None:
+    raise RuntimeError("the agent's cancel broke")
+
+
+async def hanging_cancel(context: RequestContext, events: EventQueue) -> None:
+    await asyncio.Event().wait()
+
+
+async def abandon(cancel: asyncio.Task[Any]) -> None:
+    """The cancel's caller goes away (its deadline, a disconnect) while the cancel waits for the task to finish."""
+    await yield_to_the_loop()
+    cancel.cancel()
+
+
+async def let_it_raise(cancel: asyncio.Task[Any]) -> None:
+    pass
+
+
+async def asks(context: RequestContext, events: EventQueue) -> None:
+    await events.enqueue_event(status(context, a2a_pb2.TASK_STATE_INPUT_REQUIRED))
+
+
+@pytest.mark.parametrize(
+    "hold",
+    [
+        pytest.param(the_commit_is_running, id="its-commit-is-running"),
+        pytest.param(settle_task_is_in_flight, id="its-SettleTask-is-in-flight"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("native_cancel", "end"),
+    [
+        pytest.param(None, abandon, id="the-cancel-is-abandoned"),
+        pytest.param(raising_cancel, let_it_raise, id="the-cancel-raises"),
+    ],
+)
+async def test_a_cancel_that_ends_early_never_frees_a_turn_the_store_is_settling(
+    serve: Callable[[AgentExecutor], SubstrateRequestHandler],
+    store: KAgentTaskStore,
+    fake: FakeTaskStoreService,
+    memory: Memory,
+    monkeypatch: pytest.MonkeyPatch,
+    hold: Callable[[Turn], Hold],
+    native_cancel: Script | None,
+    end: Callable[[asyncio.Task[Any]], Awaitable[None]],
+) -> None:
+    release, held = hold(Turn(serve, store, fake, memory, monkeypatch))
+    executor = ScriptedExecutor(staging(memory, asks))
+    if native_cancel is not None:
+        monkeypatch.setattr(executor, "cancel", native_cancel)
+    handler = serve(executor)
+    paused = asyncio.create_task(send_unary(handler, send_request("second")))
+    await within(held())
+    turns = store._reservation
+    assert turns is not None and turns.settling == "run"
+
+    cancel = asyncio.create_task(
+        handler.on_cancel_task(a2a_pb2.CancelTaskRequest(id=executor.task_id), ServerCallContext())
+    )
+    await until(lambda: turns.cancelling)
+    await end(cancel)
+    await ended(cancel)
+
+    # The turn's memory is still being written, or not yet published by kagent: the session is not free.
+    refused = await outcome_of(send_unary(serve(ScriptedExecutor(completes)), send_request("too early")))
+    assert isinstance(refused, UnsupportedOperationError), refused
+    assert refused.message == "session already has active work"
+    release.set()
+    await outcome_of(paused)
+    await the_session_is_free(serve, store)
+    assert memory.hooks == ["commit"] and memory.staged() == []
+
+
+@pytest.mark.parametrize(
+    ("native_cancel", "end"),
+    [
+        pytest.param(hanging_cancel, abandon, id="the-cancel-is-abandoned"),
+        pytest.param(raising_cancel, let_it_raise, id="the-cancel-raises"),
+    ],
+)
+async def test_a_cancel_that_ends_before_the_store_took_a_boundary_frees_the_session(
+    serve: Callable[[AgentExecutor], SubstrateRequestHandler],
+    store: KAgentTaskStore,
+    fake: FakeTaskStoreService,
+    memory: Memory,
+    monkeypatch: pytest.MonkeyPatch,
+    native_cancel: Script,
+    end: Callable[[asyncio.Task[Any]], Awaitable[None]],
+) -> None:
+    async def runs_until_cancelled(context: RequestContext, events: EventQueue) -> None:
+        await events.enqueue_event(status(context, WORKING))
+        await asyncio.Event().wait()
+
+    executor = ScriptedExecutor(staging(memory, runs_until_cancelled))
+    monkeypatch.setattr(executor, "cancel", native_cancel)
+    handler = serve(executor)
+    sending = asyncio.create_task(send_unary(handler, send_request("second")))
+    await within(executor.started.wait())
+    await within(fake.wait_for_call(lambda call: call[0] == "UpdateTask"))
+    turns = store._reservation
+    assert turns is not None
+
+    cancel = asyncio.create_task(
+        handler.on_cancel_task(a2a_pb2.CancelTaskRequest(id=executor.task_id), ServerCallContext())
+    )
+    await until(lambda: turns.cancelling)
+    await end(cancel)
+    await ended(cancel)
+
+    # The cancel is over and no boundary of the turn reached the store: the cancel's backstop lets the turn go.
+    await outcome_of(sending)
+    await within(executor.stopped.wait())
+    await the_session_is_free(serve, store)
+    assert "commit" not in memory.hooks and memory.staged() == []
+
+
+# --- (L2) a resent follow-up queued behind its twin whose client left -------------------------------------------------
 
 
 async def test_a_resent_follow_up_queued_behind_its_twin_whose_client_left_does_not_deadlock(
@@ -723,7 +870,7 @@ async def test_a_resent_follow_up_queued_behind_its_twin_whose_client_left_does_
     await the_session_is_free(serve, store)
 
 
-# --- (L3) a drain that aborts finishes, whatever still holds the session -----------------------------------------------
+# --- (L3) a drain that aborts finishes, whatever still holds the session ----------------------------------------------
 
 Unwedge = Callable[[], Awaitable[None]]
 
