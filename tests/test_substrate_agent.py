@@ -30,19 +30,39 @@ from a2a.server.events import EventQueueLegacy
 from a2a.types import Message, Part, Role, SendMessageRequest, Task, a2a_pb2, a2a_pb2_grpc
 from a2a.utils.errors import InternalError
 from fastapi import FastAPI
+from google.protobuf import json_format
 from orchestrator.core.db import WrappedDatabase
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai import DeferredToolResults
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelRequestPart,
+    ModelResponse,
+    ModelResponsePart,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.run import AgentRunResultEvent
 
 from orchestrator_agent import app as app_module
 from orchestrator_agent import mcp_client
 from orchestrator_agent.adapters.a2a.adapter import NO_PERSON_TOKEN_MESSAGE, WFOAgentExecutor
+from orchestrator_agent.adapters.a2a.kagent import HITL_EXTENSION_URI
+from orchestrator_agent.form_fill.start import pending_start, question
 from orchestrator_agent.mcp_client import NoPersonTokenError
-from orchestrator_agent.persistence import PostgresStateBackend, StatePersistence
+from orchestrator_agent.persistence import (
+    PostgresStateBackend,
+    StatePersistence,
+    dump_messages,
+    load_messages,
+    snapshot_data,
+)
 from orchestrator_agent.security import AuthMiddleware
 from orchestrator_agent.settings import agent_settings
 from orchestrator_agent.settle_hook import BEFORE_SETTLE_KEY, ON_UNSETTLED_KEY, PERSISTED_KEY
-from orchestrator_agent.state import FormFillSession, Reply, SearchState
+from orchestrator_agent.state import ApprovalStop, FormFillSession, FormPhase, SearchState
 from orchestrator_agent.substrate import lifespan as lifespan_module
 from orchestrator_agent.substrate import task_store as task_store_module
 from orchestrator_agent.substrate.bootstrap import RuntimeSettings
@@ -52,6 +72,7 @@ from orchestrator_agent.substrate.identity import person_token
 from orchestrator_agent.substrate.runtime import SubstrateRuntime
 from orchestrator_agent.substrate.state_store import FileStateBackend, FileStatePersistence, conversation_digest
 from orchestrator_agent.substrate.task_store import FAILED_SAVE_KEY, NATIVE_SETTLED_KEY, KAgentTaskStore
+from orchestrator_agent.tool_names import START_WORKFLOW_TOOL
 from orchestrator_agent.turn import ConversationLocks, SingleSessionTurns
 from tests.conftest import mock_event_stream
 from tests.substrate_fakes import EchoExecutor, FakeTaskStoreService, fake_controller, within, yield_to_the_loop
@@ -64,7 +85,9 @@ RUNTIME = RuntimeSettings(
     control_plane_url="http://controller:8083", gateway_url="http://gateway:8084", name="wfo", namespace="ns"
 )
 AUTHORIZED = (("authorization", f"Bearer {TOKEN}"),)
-FORM_WORKFLOW, FORM_QUESTION = "create_port", "Which subscription?"
+# A caller that can show a person the start to approve: it activated kagent's HITL extension on the call.
+ACTIVATES_HITL = (("a2a-extensions", HITL_EXTENSION_URI),)
+FORM_WORKFLOW, START_CALL, STARTED = "create_port", "call-start-1", "Started create_port."
 
 
 # --- the stubbed agent turn ----------------------------------------------------------------------------------------
@@ -88,8 +111,10 @@ class _Result:
 class StubAgent:
     """Answers each question with ``Answer to: <question>``; records what each run got, and can hang, fail or pause.
 
-    With ``pause`` the run opens a form and ends with a form-fill reply that asks something, which the executor sends
-    as an ``input-required`` pause (through :class:`PausingTransport`). Each call records the form open when it started.
+    With ``pause`` the run stops on ``start_workflow``, as the form-fill skill's run does when a form is complete: the
+    form waits in ``confirming`` and the run's history ends with the start call, unanswered, which the executor sends
+    as an ``input-required`` pause. A run given the person's decision (``deferred_tool_results``) goes on from that
+    call: it answers it, and the form is over. Each call records the form open when it started.
     """
 
     hang: asyncio.Event | None = None
@@ -99,40 +124,32 @@ class StubAgent:
     started: asyncio.Event = field(default_factory=asyncio.Event)
 
     @asynccontextmanager
-    async def run_stream_events(self, question: str, **kwargs: Any) -> AsyncIterator[Any]:
-        form = kwargs["deps"].state.form_fill
+    async def run_stream_events(self, question: str | None, **kwargs: Any) -> AsyncIterator[Any]:
+        state = kwargs["deps"].state
+        form = state.form_fill
         self.calls.append({"question": question, "form_at_start": form.model_copy() if form else None, **kwargs})
         self.started.set()
         if self.hang is not None:
             await self.hang.wait()
         if self.error is not None:
             raise self.error
-        if self.pause:
-            kwargs["deps"].state.form_fill = FormFillSession(workflow_key=FORM_WORKFLOW)
-            kwargs["deps"].state.form_reply = Reply(text=FORM_QUESTION)
-        answer = f"Answer to: {question}"
-        history = [
-            *(kwargs.get("message_history") or []),
-            ModelRequest(parts=[UserPromptPart(question)]),
-            ModelResponse(parts=[TextPart(answer)]),
-        ]
+        answer, request, response = self._turn(state, question, kwargs.get("deferred_tool_results"))
+        history = [*(kwargs.get("message_history") or []), ModelRequest(parts=request), ModelResponse(parts=response)]
         yield mock_event_stream(AgentRunResultEvent(result=_Result(answer, history)))  # type: ignore[arg-type]
 
-
-class PausingTransport:
-    """A HITL transport that shows every stop, as an ``input-required`` pause carrying the reply's text."""
-
-    def shows_stops(self, request: RequestContext) -> bool:
-        return True
-
-    def read(self, session: Any, request: RequestContext) -> None:
-        return None
-
-    def pause(self, reply: Reply, session: Any, request: RequestContext) -> dict[str, Any]:
-        return {"urn:test:stop": {"question": reply.text}}
-
-    def words(self, reply: Reply) -> str:
-        return reply.text
+    def _turn(
+        self, state: SearchState, question: str | None, decided: DeferredToolResults | None
+    ) -> tuple[str, list[ModelRequestPart], list[ModelResponsePart]]:
+        """The run's answer and the messages it adds: the request it was given, and the model's response."""
+        if decided is not None:  # the person decided on the start the run stopped on: the run goes on from that call
+            state.form_fill = None
+            return STARTED, [ToolReturnPart(START_WORKFLOW_TOOL, STARTED, tool_call_id=START_CALL)], [TextPart(STARTED)]
+        if self.pause:  # the form is complete: the run stops on ``start_workflow``, for the person's approval
+            state.form_fill = FormFillSession(workflow_key=FORM_WORKFLOW, status=FormPhase.CONFIRMING)
+            start = ToolCallPart(START_WORKFLOW_TOOL, {}, tool_call_id=START_CALL)
+            return "", [UserPromptPart(question or "")], [start]
+        answer = f"Answer to: {question}"
+        return answer, [UserPromptPart(question or "")], [TextPart(answer)]
 
 
 def _wrapped_no_person_token() -> Exception:
@@ -230,17 +247,24 @@ class Served:
     data_dir: Path
 
     async def send(
-        self, text: str, metadata: tuple[tuple[str, str], ...] = AUTHORIZED, context_id: str = "", task_id: str = ""
+        self,
+        text: str,
+        metadata: tuple[tuple[str, str], ...] = AUTHORIZED,
+        context_id: str = "",
+        task_id: str = "",
+        carries: dict[str, Any] | None = None,
     ) -> a2a_pb2.SendMessageResponse:
-        request = a2a_pb2.SendMessageRequest(
-            message=a2a_pb2.Message(
-                message_id=str(uuid4()),
-                role=a2a_pb2.ROLE_USER,
-                parts=[a2a_pb2.Part(text=text)],
-                context_id=context_id,
-                task_id=task_id,
-            )
+        """Send ``text`` with the call's ``metadata``; ``carries`` is the message's own metadata (a decision)."""
+        message = a2a_pb2.Message(
+            message_id=str(uuid4()),
+            role=a2a_pb2.ROLE_USER,
+            parts=[a2a_pb2.Part(text=text)],
+            context_id=context_id,
+            task_id=task_id,
         )
+        if carries is not None:
+            json_format.ParseDict(carries, message.metadata)
+        request = a2a_pb2.SendMessageRequest(message=message)
         response: a2a_pb2.SendMessageResponse = await self.client.SendMessage(request, metadata=metadata, timeout=10.0)
         return response
 
@@ -266,11 +290,10 @@ def identity(tmp_path: Path) -> Path:
     return path
 
 
-def substrate_executor(agent: Any, backend: FileStateBackend, transports: Any = None) -> WFOAgentExecutor:
+def substrate_executor(agent: Any, backend: FileStateBackend) -> WFOAgentExecutor:
     """The executor as ``build_agent_executor`` makes it."""
     return WFOAgentExecutor(
         agent,
-        transports,
         state=backend,
         turns=SingleSessionTurns(),
         commit_before_settle=True,
@@ -287,13 +310,12 @@ def serve(data_dir: Path, identity: Path) -> Callable[..., Any]:
         agent: Any,
         faults: Faults | None = None,
         controller: tuple[ControllerClient, FakeTaskStoreService] | None = None,
-        transports: Any = None,
     ) -> AsyncIterator[Served]:
         async with nullcontext(controller) if controller is not None else fake_controller() as (client, fake):
             recorded = faults or Faults(rpc_calls=fake.calls)
             store = KAgentTaskStore(client, identity)
             handler = SubstrateRequestHandler(
-                agent_executor=substrate_executor(agent, RecordedBackend(data_dir, recorded), transports),
+                agent_executor=substrate_executor(agent, RecordedBackend(data_dir, recorded)),
                 task_store=store,
                 agent_card=CARD,
                 extended_agent_card=CARD,
@@ -437,7 +459,7 @@ async def test_a_failed_boundary_save_leaves_the_memory_as_it_was(
     agent = StubAgent()
     async with fake_controller() as controller:
         faults = Faults(rpc_calls=controller[1].calls)
-        async with serve(agent, faults, controller, transports=[PausingTransport()]) as served:
+        async with serve(agent, faults, controller) as served:
             await served.send("list the ports", context_id="chat-1")
             first_task = served.created_task_ids()[0]
             remembered = state_file(served.data_dir, "chat-1").read_bytes()
@@ -453,7 +475,7 @@ async def test_a_failed_boundary_save_leaves_the_memory_as_it_was(
 
             answer: a2a_pb2.SendMessageResponse | grpc.aio.AioRpcError
             try:
-                answer = await served.send("only the active ones", context_id="chat-1")
+                answer = await served.send("only the active ones", AUTHORIZED + ACTIVATES_HITL, context_id="chat-1")
             except grpc.aio.AioRpcError as error:
                 answer = error
             await within(faults.rolled_back.wait())
@@ -593,29 +615,60 @@ async def test_cancelling_a_running_turn_leaves_no_committed_state_and_no_staged
     assert staged_files(served.data_dir) == []
 
 
-# --- a form turn pauses as input-required, settles, and resumes on the same task -----------------------------------
+# --- a start awaiting approval pauses as input-required, settles, and resumes on the same task -----------------------
+
+# The person's decision as kagent's HITL extension carries it on the message that answers the pause.
+APPROVED = {HITL_EXTENSION_URI: {"type": "tool_approval_response", "approvals": [{"id": START_CALL, "approved": True}]}}
 
 
-async def test_an_input_required_form_turn_settles_and_resumes_on_the_same_task(serve: Callable[..., Any]) -> None:
+def committed(served: Served) -> dict[str, Any]:
+    """The conversation's committed memory, as the file on the volume holds it."""
+    document: dict[str, Any] = json.loads(state_file(served.data_dir, "chat-1").read_bytes())
+    return document
+
+
+async def test_a_start_awaiting_approval_pauses_settles_and_resumes_on_the_same_task(serve: Callable[..., Any]) -> None:
     agent = StubAgent(pause=True)
 
-    async with serve(agent, transports=[PausingTransport()]) as served:
-        paused = await served.send("open a port", context_id="chat-1")
-        committed_at_the_pause = json.loads(state_file(served.data_dir, "chat-1").read_bytes())
+    async with serve(agent) as served:
+        paused = await served.send("start create_port", AUTHORIZED + ACTIVATES_HITL, context_id="chat-1")
+        at_the_pause = committed(served)
         agent.pause = False
-        answered = await served.send("subscription 42", context_id="chat-1", task_id=paused.task.id)
+        answered = await served.send(
+            "", AUTHORIZED + ACTIVATES_HITL, context_id="chat-1", task_id=paused.task.id, carries=APPROVED
+        )
+        after = committed(served)
         calls, requests = served.fake.calls, served.fake.requests
 
     task_id = paused.task.id
     assert paused.task.status.state == INPUT_REQUIRED
-    assert paused.task.status.message.parts[0].text == FORM_QUESTION
-    # The pause turn's memory was committed with the form open.
-    assert committed_at_the_pause["state"]["form_fill"]["workflow_key"] == FORM_WORKFLOW
-    # The answer resumed the same task, from that memory: the open form and the first exchange.
+    pause = paused.task.status.message
+    assert pause.parts[0].text == question(ApprovalStop(workflow_key=FORM_WORKFLOW))
+    assert HITL_EXTENSION_URI in pause.extensions
+    request = json_format.MessageToDict(pause.metadata)[HITL_EXTENSION_URI]
+    assert (request["type"], [tool["id"] for tool in request["tools"]]) == ("tool_approval_request", [START_CALL])
+    # The pause turn's memory was committed with the form waiting for the approval, and the start call unanswered.
+    assert (at_the_pause["state"]["form_fill"]["workflow_key"], at_the_pause["state"]["form_fill"]["status"]) == (
+        FORM_WORKFLOW,
+        FormPhase.CONFIRMING,
+    )
+    waiting = pending_start(load_messages(at_the_pause["state"]["message_history"]) or [])
+    assert waiting is not None and waiting.tool_call_id == START_CALL
+    # The decision resumed the same task, from that memory: the waiting form and the run that stopped on the start.
     assert (answered.task.id, answered.task.status.state) == (task_id, COMPLETED)
+    assert answered.task.status.message.parts[0].text == STARTED
     assert served.created_task_ids() == [task_id]
-    assert agent.calls[1]["form_at_start"] == FormFillSession(workflow_key=FORM_WORKFLOW)
-    assert remembered(agent, 1) == ["open a port", "Answer to: open a port"]
+    resumed = agent.calls[1]
+    assert resumed["question"] is None  # no new prompt: the run goes on from the start call
+    assert resumed["deferred_tool_results"] == DeferredToolResults(approvals={START_CALL: True})
+    assert (resumed["form_at_start"].workflow_key, resumed["form_at_start"].status) == (
+        FORM_WORKFLOW,
+        FormPhase.CONFIRMING,
+    )
+    assert remembered(agent, 1) == ["start create_port", f"call {START_WORKFLOW_TOOL}"]
+    # The follow-up's memory is committed too: the start answered, the form over.
+    assert after["state"]["form_fill"] is None
+    assert pending_start(load_messages(after["state"]["message_history"]) or []) is None
     # One settle per turn, each right after its boundary UpdateTask; each turn's commit (the hook the turn left on its
     # own request, the follow-up's included) ran between the two.
     settles = [index for index, call in enumerate(calls) if call[0] == "SettleTask"]
@@ -628,6 +681,105 @@ async def test_an_input_required_form_turn_settles_and_resumes_on_the_same_task(
     ]
     assert [at for step, at in served.faults.log if step == "commit"] == settles
     assert staged_files(served.data_dir) == []
+
+
+async def test_a_message_without_a_decision_shows_the_waiting_start_again_and_keeps_the_memory(
+    serve: Callable[..., Any],
+) -> None:
+    """One pause per call of the agent (kagent's): a message without a decision is shown the start again, nothing runs."""
+    agent = StubAgent(pause=True)
+
+    async with serve(agent) as served:
+        paused = await served.send("start create_port", AUTHORIZED + ACTIVATES_HITL, context_id="chat-1")
+        at_the_pause = state_file(served.data_dir, "chat-1").read_bytes()
+        again = await served.send("well?", AUTHORIZED + ACTIVATES_HITL, context_id="chat-1", task_id=paused.task.id)
+        calls = served.fake.calls
+
+    task_id = paused.task.id
+    assert (again.task.id, again.task.status.state) == (task_id, INPUT_REQUIRED)
+    assert again.task.status.message.parts[0].text == question(ApprovalStop(workflow_key=FORM_WORKFLOW))
+    assert len(agent.calls) == 1  # nothing ran for the message without a decision
+    # Nothing of that turn was staged or committed: the memory is the pause's, still waiting for the decision.
+    assert state_file(served.data_dir, "chat-1").read_bytes() == at_the_pause
+    assert [step for step in served.faults.steps() if step != "rollback"] == ["save_turn", "commit"]
+    assert staged_files(served.data_dir) == []
+    # Both turns settled their input-required boundary once.
+    assert [call[:2] for call in calls if call[0] == "SettleTask"] == [("SettleTask", task_id)] * 2
+
+
+async def test_a_decision_without_a_persons_token_fails_before_it_is_applied(serve: Callable[..., Any]) -> None:
+    """The token is checked before the approval is read: an approval never runs, or closes a form, as the service."""
+    agent = StubAgent(pause=True)
+
+    async with serve(agent) as served:
+        paused = await served.send("start create_port", AUTHORIZED + ACTIVATES_HITL, context_id="chat-1")
+        at_the_pause = state_file(served.data_dir, "chat-1").read_bytes()
+        refused = await served.send("", ACTIVATES_HITL, context_id="chat-1", task_id=paused.task.id, carries=APPROVED)
+
+    assert (refused.task.id, refused.task.status.state) == (paused.task.id, FAILED)
+    assert refused.task.status.message.parts[0].text == NO_PERSON_TOKEN_MESSAGE
+    assert len(agent.calls) == 1  # the start was not run on
+    assert state_file(served.data_dir, "chat-1").read_bytes() == at_the_pause  # still waiting for the decision
+    assert staged_files(served.data_dir) == []
+
+
+# What the code before workflow approval became the framework's tool approval wrote as a waiting form.
+_OLDER_FORM = {
+    "workflow_key": FORM_WORKFLOW,
+    "values": {"port_mode": "tagged"},
+    "pages": [],
+    "page_inputs": [{"port_mode": "tagged"}],
+    "resolved": {},
+    "waiting": [],
+    "consents": {},
+    "asked": [],
+    "interpreted": {},
+    "pending": {"ask": [{"name": "port_mode"}]},
+    "unseen": False,
+}
+
+
+@pytest.mark.parametrize(
+    ("status", "kept"),
+    [
+        pytest.param("gathering", True, id="a-form-being-filled-loads"),
+        pytest.param("confirming", True, id="a-form-at-its-old-approval-loads-without-a-waiting-start"),
+        pytest.param("opening", False, id="a-status-that-no-longer-exists-is-moved-aside"),
+    ],
+)
+async def test_an_older_form_fill_shape_on_the_volume_never_crashes_a_turn(
+    serve: Callable[..., Any], status: str, kept: bool
+) -> None:
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart("open a port")]),
+        ModelResponse(parts=[TextPart("Which mode?")]),
+    ]
+    older = snapshot_data(SearchState(), 4) | {"agent_type": "a2a", "updated_at": "2026-12-01T00:00:00+00:00"}
+    older["state"] |= {
+        "form_fill": _OLDER_FORM | {"status": status},
+        "message_history": dump_messages(history),
+    }
+    agent = StubAgent()
+
+    async with serve(agent) as served:
+        conversations(served.data_dir).mkdir(parents=True)
+        state_file(served.data_dir, "chat-1").write_text(json.dumps(older))
+        response = await served.send("tagged", context_id="chat-1")
+        moved_aside = sorted(path.name for path in conversations(served.data_dir).glob("*.corrupt-*"))
+
+    # The turn ran and its memory was committed either way; a form the code no longer reads is not a crash.
+    assert response.task.status.state == COMPLETED
+    assert response.task.status.message.parts[0].text == "Answer to: tagged"
+    form = agent.calls[0]["form_at_start"]
+    if kept:
+        assert (form.workflow_key, form.status, form.page_inputs) == (FORM_WORKFLOW, status, [{"port_mode": "tagged"}])
+        assert remembered(agent, 0) == ["open a port", "Which mode?"]
+        assert moved_aside == []
+    else:
+        # As ``persistence.read_state`` leaves such a thread out in standalone mode: the conversation starts empty.
+        assert form is None and agent.calls[0]["message_history"] is None
+        assert moved_aside == [f"{conversation_digest('chat-1')}.json.corrupt-1"]
+    assert committed(served)["sequence"] == (5 if kept else 0)
 
 
 # --- one turn at a time: a send before the session's turn has settled is refused (R21) -------------------------------
@@ -648,9 +800,18 @@ def arrived(fake: FakeTaskStoreService, rpc: str, matches: Callable[[Any], bool]
     )
 
 
+def _shown(part: ModelRequestPart | ModelResponsePart) -> str:
+    """A part of the memory as a test names it: its text, or ``call <tool>`` for a tool call."""
+    match part:
+        case ToolCallPart(tool_name=tool_name):
+            return f"call {tool_name}"
+        case _:
+            return str(getattr(part, "content", ""))
+
+
 def remembered(agent: StubAgent, call: int) -> list[str]:
     """The texts of the memory the agent's ``call``-th run started from."""
-    return [part.content for message in agent.calls[call]["message_history"] for part in message.parts]
+    return [_shown(part) for message in agent.calls[call]["message_history"] for part in message.parts]
 
 
 def refused_as_busy(outcome: object) -> bool:
@@ -1038,7 +1199,7 @@ async def test_build_agent_executor_forbids_the_service_token_and_checks_the_con
         record("verify_tool_contract")
 
     monkeypatch.setattr(type(agent_settings), "create_model", lambda self: record("create_model", "test"))
-    monkeypatch.setattr(app_module, "build_form_fill_skill", lambda model: record("build_form_fill_skill"))
+    monkeypatch.setattr(app_module, "build_form_fill_skill", lambda: record("build_form_fill_skill"))
     monkeypatch.setattr(app_module, "build_agent", lambda *args, **kwargs: record("build_agent", StubAgent()))
     monkeypatch.setattr(app_module, "build_core_toolset", lambda: toolset)
     monkeypatch.setattr(app_module, "verify_tool_contract", verify)
@@ -1069,7 +1230,6 @@ STANDALONE_PATHS = {
     "/chats/",
     "/chats/{thread_id}",
     "/chats/{thread_id}/exports/{query_id}",
-    "/chats/{thread_id}/options/{field}",
     "/health/",
 }
 
