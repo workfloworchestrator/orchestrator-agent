@@ -61,12 +61,11 @@ CallCore = Callable[[RunContext[FormDeps]], CallTool]
 ANY_OBJECT = SchemaValidator(core_schema.dict_schema())
 
 SUBMIT_DESCRIPTION = (
-    "Submit the current page of the form. The parameters are the page's fields: fill them from what the person "
-    "said, translated into the values the schema takes, nothing invented. A required field must be given; an "
-    "optional one left out keeps its default. The orchestrator validates the page and answers: 'accepted' with "
-    "the next page (this tool's parameters then become that page's fields), 'rejected' with what is missing or "
-    "wrong (fix it from what the person said, or ask them), or 'complete' (the person is then asked to approve "
-    "the start; say nothing more)."
+    "Validate the current page without starting the workflow. For each field use the person's input or "
+    "the specific earlier result they referred to for that field. Never invent a value. Submit once all "
+    "required fields are known. Omitted optional fields keep their defaults. On 'accepted', fill the next "
+    "page using this tool's updated parameters. On 'rejected', correct the named fields or ask for missing "
+    "information. On 'complete', call start_workflow immediately for approval."
 )
 SEARCH_DESCRIPTION = (
     "Find the options of a field of the current page that some words fit: for a field whose description says "
