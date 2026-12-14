@@ -36,8 +36,27 @@ async def within(awaitable: Awaitable[_T]) -> _T:
     return await asyncio.wait_for(awaitable, TIMEOUT)
 
 
+async def until(condition: Callable[[], bool]) -> None:
+    """Return once ``condition()`` holds, however long a thread, a socket or an RPC takes to get it there.
+
+    Bounded by :data:`TIMEOUT`, so a regression fails the test instead of hanging it.
+    """
+
+    async def poll() -> None:
+        while not condition():
+            await asyncio.sleep(0.001)
+
+    await within(poll())
+
+
 async def yield_to_the_loop(times: int = 20) -> None:
-    """Let every ready task run a few steps; never relied on for ordering, only to give a regression its chance."""
+    """Let every ready task run a few steps, to give a regression its chance to show.
+
+    For what needs loop steps and nothing else, such as a negative assertion ("no countdown began"): how many steps
+    that takes does not depend on the machine. Whatever waits for a thread (``asyncio.to_thread``), a socket or an RPC
+    takes a number of steps that does, so counting steps never proves that it happened: wait for it with
+    :func:`within` or :func:`until`, or have the test hold it with an event.
+    """
     for _ in range(times):
         await asyncio.sleep(0)
 

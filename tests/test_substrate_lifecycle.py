@@ -45,6 +45,7 @@ from tests.substrate_fakes import (
     fake_controller,
     send_request,
     status,
+    until,
     within,
     yield_to_the_loop,
 )
@@ -77,29 +78,57 @@ TERMINAL_CODES = [grpc.StatusCode.NOT_FOUND, grpc.StatusCode.PERMISSION_DENIED, 
 
 
 class FakeClock:
-    """A ``sleep`` that lasts until the test wakes it, with a queue of the sleeps begun."""
+    """A ``sleep`` that lasts until the test wakes it, with a record of the sleeps begun.
+
+    A sleep that was cancelled (a timer was disarmed) is no countdown any more, so ``next_sleep`` and ``asleep`` leave
+    it out.
+    """
 
     def __init__(self) -> None:
-        self._sleeps: asyncio.Queue[tuple[float, asyncio.Future[None]]] = asyncio.Queue()
+        self._begun: list[tuple[float, asyncio.Future[None]]] = []
 
     async def sleep(self, delay: float) -> None:
         wake: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        self._sleeps.put_nowait((delay, wake))
+        self._begun.append((delay, wake))
         await wake
+
+    def _counting_down(self) -> list[tuple[float, asyncio.Future[None]]]:
+        return [(delay, wake) for delay, wake in self._begun if not wake.cancelled()]
 
     async def next_sleep(self) -> tuple[float, asyncio.Future[None]]:
         """The delay and the wake-up of the next sleep begun, waiting for it if none is pending."""
-        return await within(self._sleeps.get())
+        await until(lambda: bool(self._counting_down()))
+        begun = self._counting_down()[0]
+        self._begun.remove(begun)
+        return begun
 
     def asleep(self) -> bool:
-        """Whether a sleep was begun that ``next_sleep`` has not returned yet."""
-        return not self._sleeps.empty()
+        """Whether a sleep was begun that ``next_sleep`` has not returned yet and that was not cancelled."""
+        return bool(self._counting_down())
 
     async def wake_next(self) -> float:
         """Wake the next sleep begun, and return its delay."""
         delay, wake = await self.next_sleep()
         wake.set_result(None)
         return delay
+
+
+class ReportNowSpy:
+    """Notes each call of ``monitor.report_now`` as it starts, and the answer of the first as it ends."""
+
+    def __init__(self, monitor: IdleMonitor, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.calls = 0
+        self.answer: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        report_now = monitor.report_now
+
+        async def spy() -> bool:
+            self.calls += 1
+            accepted = await report_now()
+            if not self.answer.done():
+                self.answer.set_result(accepted)
+            return accepted
+
+        monkeypatch.setattr(monitor, "report_now", spy)
 
 
 def report_calls(fake: FakeTaskStoreService) -> list[Any]:
@@ -147,9 +176,21 @@ def clock() -> FakeClock:
 
 
 @pytest.fixture
-def idle(store: KAgentTaskStore, clock: FakeClock) -> IdleMonitor:
-    """Idle reporting after ``IDLE_TIMEOUT``, on the fake clock, with back-offs at the bottom of their jitter."""
-    return store.enable_idle_reporting(IDLE_TIMEOUT, sleep=clock.sleep, jitter=lambda: 0.0)
+def idle(store: KAgentTaskStore, clock: FakeClock, monkeypatch: pytest.MonkeyPatch) -> IdleMonitor:
+    """Idle reporting after ``IDLE_TIMEOUT``, on the fake clock, with back-offs at the bottom of their jitter.
+
+    The monitor is given the session identity directly. Through the store it is read in a thread, a hop that takes a
+    number of loop steps depending on the machine, so a test could not tell a timer not armed yet from one that never
+    will be. Without the hop, a timer begins its countdown on its first loop step. The store's own RPCs still read the
+    identity file.
+    """
+
+    async def session_id() -> str:
+        return SESSION_ID
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_session_id", session_id)  # the monitor keeps the one it is built with
+        return store.enable_idle_reporting(IDLE_TIMEOUT, sleep=clock.sleep, jitter=lambda: 0.0)
 
 
 @pytest.fixture
@@ -280,11 +321,10 @@ async def test_work_pauses_the_idle_timer(idle: IdleMonitor, clock: FakeClock, f
 
     first = idle.begin()
     second = idle.begin()
-    await yield_to_the_loop()
-    assert wake.cancelled()
+    assert wake.cancelled()  # a timer cancelled while it sleeps cancels its sleep at once
 
     first()
-    await yield_to_the_loop()
+    await yield_to_the_loop()  # a countdown wrongly begun here would show on its first step
     assert not clock.asleep()  # other work still runs
 
     second()
@@ -314,9 +354,13 @@ async def test_a_settled_turn_leaves_suspension_to_the_control_plane(
     turn()
     if later is not None:
         later()
-    await yield_to_the_loop()
 
-    assert clock.asleep() is rearmed
+    if rearmed:
+        delay, _ = await clock.next_sleep()
+        assert delay == IDLE_TIMEOUT
+    else:
+        await yield_to_the_loop()  # a countdown wrongly begun here would show on its first step
+        assert not clock.asleep()
     await idle.aclose()
 
 
@@ -370,10 +414,9 @@ async def test_a_turn_settled_through_the_handler_does_not_rearm_the_timer(
 
     assert await within(end_a_turn(serve, fake)) == boundary
     await within(idle.wait_inactive())
-    await yield_to_the_loop()
-
-    assert wake.cancelled()
     assert "SettleTask" in [call[0] for call in fake.calls]
+    assert wake.cancelled()
+    await yield_to_the_loop()  # a countdown wrongly begun now would show on its first step
     assert not clock.asleep()
 
 
@@ -414,15 +457,20 @@ async def test_the_report_backoff_doubles_up_to_thirty_seconds(
 
 
 async def test_drain_waits_for_the_running_turn_then_reports_idle(
-    serve: Callable[[AgentExecutor], SubstrateRequestHandler], store: KAgentTaskStore, fake: FakeTaskStoreService
+    serve: Callable[[AgentExecutor], SubstrateRequestHandler],
+    store: KAgentTaskStore,
+    fake: FakeTaskStoreService,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     release = asyncio.Event()
     _, _, sending = await start_a_turn(serve, fake, release)
+    spy = ReportNowSpy(store.idle, monkeypatch)
 
     draining = asyncio.create_task(store.drain(5.0))
-    await yield_to_the_loop()
-    assert store.draining
+    await until(lambda: store.draining)
+    await yield_to_the_loop()  # a drain that did not wait for the turn would ask to report by now
     assert not draining.done()
+    assert spy.calls == 0
     assert report_calls(fake) == []
 
     release.set()
@@ -490,14 +538,21 @@ async def test_drain_until_suspended_returns_at_once_without_a_session_identity(
 
 
 async def test_drain_until_suspended_blocks_until_cancelled_once_idle_is_accepted(
-    serve: Callable[[AgentExecutor], SubstrateRequestHandler], store: KAgentTaskStore, fake: FakeTaskStoreService
+    serve: Callable[[AgentExecutor], SubstrateRequestHandler],
+    store: KAgentTaskStore,
+    fake: FakeTaskStoreService,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    spy = ReportNowSpy(store.idle, monkeypatch)
+
     async with runtime_of(serve(ScriptedExecutor(completes))) as runtime:
         suspending = asyncio.create_task(runtime.drain_until_suspended())
-        await within(fake.wait_for_call(lambda call: call[0] == "ReportIdle"))
-        await yield_to_the_loop()
+        # Once the control plane has accepted the idle report, the drain has nothing left to do but wait for the
+        # suspension: it is done if it returns, so it is checked for being still pending only after the answer is known.
+        assert await within(spy.answer) is True
+        done, _ = await asyncio.wait({suspending}, timeout=0.05)
 
-        assert not suspending.done()
+        assert not done
         assert store.draining
         assert set((await health_statuses(runtime)).values()) == {health_pb2.HealthCheckResponse.NOT_SERVING}
 
