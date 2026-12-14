@@ -150,22 +150,30 @@ does not. The one call made without a person is the check of Core's tool list at
   under the turn) is let go, and its run stopped, as soon as the SDK closes its event stream, or after 30 s in which
   the turn made no call to kagent at the latest; its memory is not written.
 - **Kagent still holds a turn the runtime let go of without a settled final state.** When the runtime frees its own
-  hold on a turn whose final state kagent never saw settled (the final state was never saved, or the A2A SDK saved
-  its own `failed` while the agent was still running), kagent still treats that task as in progress. It refuses new
-  dispatches to the Session as busy until an idle report publishes the task, after `KAGENT_IDLE_TIMEOUT` (the
-  controller's default is 5 minutes), or until the Session restarts; then the Session is suspended, and the next send
-  wakes it. A turn the SDK fails *after* the agent stopped is settled as `failed` and does not hold the Session.
-  Kagent also refuses the idle report while such a task looks busy, and the runtime retries that report for as long
-  as kagent says busy, so a drain can last until the worker kills the runtime: the worker's grace is 30 minutes,
-  kagent's default drain timeout 20 minutes (25 at most), so the drain timeout plus the runtime's 30 s abort grace
-  fits. These facts come from reading kagent at commit `573be1043ee0db91bebc4924dc61111bdacea507` (dispatch refuses
-  while a task is submitted or working, or a saved final state is unpublished; the idle report treats a working task
-  without a saved final state as busy) and are **not yet confirmed on a cluster**: step 9 of the
-  [acceptance run](kagent-harness-cluster-run.md#b-the-acceptance-run) observes them.
+  hold on a turn, kagent does not necessarily free the Session with it. The two ways this can happen differ a lot:
+  - *The A2A SDK saved its own `failed` while the agent was still running.* The task is `failed` in kagent but its
+    final state is not settled. Kagent refuses new dispatches to the Session as busy until an idle report publishes
+    the task, after `KAGENT_IDLE_TIMEOUT` (the controller's default is 5 minutes), or until the Session restarts;
+    then the Session is suspended, and the next send wakes it.
+  - *No final state was ever saved* (for example the 30 s grace ran out before the turn's final state reached
+    kagent, or the SDK's own `failed` could not be saved). Kagent keeps the task **in progress**, and it refuses the
+    idle report while a task without a saved final state looks busy. The runtime retries that report for as long as
+    kagent says busy, so the idle timeout does not recover the Session: it stays busy until the Session restarts (and
+    a drain can last until the worker kills the runtime).
+
+  A turn the SDK fails *after* the agent stopped is settled as `failed` and does not hold the Session. For the
+  drain: the worker's grace is 30 minutes, kagent's default drain timeout 20 minutes (25 at most), so the drain
+  timeout plus the runtime's 30 s abort grace fits. These facts come from reading kagent at commit
+  `573be1043ee0db91bebc4924dc61111bdacea507` (dispatch refuses while a task is submitted or working, or a saved
+  final state is unpublished; the idle report treats a working task without a saved final state as busy) and are
+  **not yet confirmed on a cluster**. Step 9 of the [acceptance run](kagent-harness-cluster-run.md#b-the-acceptance-run)
+  observes only the first case (the SDK's own `failed`); the second cannot be provoked on purpose with the gate, so
+  it stays unverified until it is seen, and it is the worse of the two.
 - **Open decision:** whether the runtime should itself save and settle a `failed` task once the agent has stopped, for
-  a turn kagent never saw a settled final state for, so that kagent frees the Session at once. It is left until step
-  9 of the acceptance run has shown what kagent does, since whether kagent accepts `SettleTask` for such a state is
-  unverified and a wrong guess would publish a wrong task state.
+  a turn kagent never saw a settled final state for, so that kagent frees the Session at once. It matters most for the
+  second case above, where nothing else frees the Session short of a restart. It is left until step 9 of the
+  acceptance run has shown what kagent does for the first case, since whether kagent accepts `SettleTask` for such a
+  state is unverified and a wrong guess would publish a wrong task state.
 - **A failed `SettleTask` after the memory was written** fails the call with the RPC's error while kagent keeps the
   turn's final state saved but not settled; the memory on `/data` already holds that turn. The Session is free for the
   next send.

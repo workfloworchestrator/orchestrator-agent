@@ -137,8 +137,11 @@ Each step names what you should observe. Write down what you saw, including when
    process is killed before the drain ends, kagent reports the Actor crashed and the turn is lost; note that as a
    finding. (The agent's own task deadline of 540 s ends a turn before the default drain timeout, so the *send again*
    message needs a shorter `KAGENT_DRAIN_TIMEOUT`, or the gate's `sleep` message, to be seen.)
-9. **A turn kagent never sees a settled end for.** The real agent cannot be made to do this on purpose, so use the gate
-   Harness of part A, on a Session of its own. Send `reject`: the gate answers with an event the A2A SDK refuses, so
+9. **A turn kagent never sees a settled end for (the SDK's own `failed` case only).** The real agent cannot be made to
+   do this on purpose, so use the gate Harness of part A, on a Session of its own. This step covers only the case
+   where the A2A SDK saved its own `failed`; the worse case, where no final state was ever saved and kagent keeps
+   the task in progress (the guide describes both), cannot be provoked with the gate: if you ever see a Session that
+   stays busy long after `KAGENT_IDLE_TIMEOUT`, that is it, so note it as a finding. Send `reject`: the gate answers with an event the A2A SDK refuses, so
    the SDK fails the task while the gate's run is still going, and the runtime stops that run and lets go of the turn.
    *Observe:* the send fails; kagent shows the task `failed` but not settled. Send another message at once: *Observe:*
    it is **refused as busy** (by kagent, not with the runtime's `session already has active work`). Wait for
