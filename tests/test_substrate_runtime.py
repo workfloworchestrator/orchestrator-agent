@@ -213,8 +213,8 @@ def server_spy(monkeypatch: pytest.MonkeyPatch) -> ServerSpy:
             if spy.stop_error:
                 raise spy.stop_error
 
-        server.start = spied_start  # type: ignore[method-assign]
-        server.stop = spied_stop  # type: ignore[method-assign]
+        server.start = spied_start
+        server.stop = spied_stop
         return server
 
     monkeypatch.setattr(grpc.aio, "server", spied)
@@ -445,7 +445,7 @@ async def test_shutdown_stops_accepting_and_reports_not_serving_before_gRPC_stop
     async def record_state() -> None:
         seen["readiness_open"] = accepts_connections(runtime.readiness_port)
         seen["statuses"] = {
-            name: (await runtime._health.Check(health_pb2.HealthCheckRequest(service=name), None)).status  # type: ignore[arg-type]
+            name: (await runtime._health.Check(health_pb2.HealthCheckRequest(service=name), None)).status
             for name in ("", A2A_SERVICE_NAME)
         }
 

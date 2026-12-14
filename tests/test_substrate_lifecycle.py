@@ -467,7 +467,7 @@ async def test_drain_returns_false_when_the_control_plane_refuses_for_good(
 
 async def health_statuses(runtime: SubstrateRuntime) -> dict[str, int]:
     return {
-        name: (await runtime._health.Check(health_pb2.HealthCheckRequest(service=name), None)).status  # type: ignore[arg-type]
+        name: (await runtime._health.Check(health_pb2.HealthCheckRequest(service=name), None)).status
         for name in ("", A2A_SERVICE_NAME)
     }
 

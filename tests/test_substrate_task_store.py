@@ -438,7 +438,7 @@ async def test_closing_the_client_leaves_an_injected_channel_open(
         client = ControllerClient(f"http://{target}", channel=channel)
         await client.aclose()
 
-        stub = task_store_pb2_grpc.TaskStoreServiceStub(channel)  # type: ignore[no-untyped-call]
+        stub = task_store_pb2_grpc.TaskStoreServiceStub(channel)
         await stub.ReportIdle(task_store_pb2.TaskStoreServiceReportIdleRequest(session_id=SESSION_ID), timeout=5.0)
 
     assert controller[1].calls == [("ReportIdle",)]

@@ -289,7 +289,7 @@ def serve(data_dir: Path, identity: Path) -> Callable[..., Any]:
         controller: tuple[ControllerClient, FakeTaskStoreService] | None = None,
         transports: Any = None,
     ) -> AsyncIterator[Served]:
-        async with nullcontext(controller) if controller is not None else fake_controller() as (client, fake):  # type: ignore[misc]
+        async with nullcontext(controller) if controller is not None else fake_controller() as (client, fake):
             recorded = faults or Faults(rpc_calls=fake.calls)
             store = KAgentTaskStore(client, identity)
             handler = SubstrateRequestHandler(
