@@ -222,8 +222,12 @@ have a form prepared, not started.
      refusal included, and a timeout, a dropped connection, a 5xx or a cancelled turn or crash. On the wire these look
      alike, and Core may have created the process before the error, so whether it did cannot be told. So the model is
      told, with the failed start, that the start may nevertheless have reached Core and that the person must check
-     Core's processes before asking again. After a failed start the form always closes, also when Core's verdict on
-     its pages cannot be read again: no fresh approval is asked for in that turn.
+     Core's processes before asking again. After a failed start the form closes, also when Core's verdict on its
+     pages cannot be read again, so a failed re-read does not invite a fresh approval. When the verdict *can* be read
+     and Core rejects a page, that page is reopened for the model to fix, and the model may then ask for a new
+     approval in the same turn. That is a new tool call, which the ledger does not stop (see below): when the first
+     start did reach Core (Core's rejection may itself show it, for example a value now in use), approving the new one
+     starts a second process.
 
   Approving the same start again then reads the record first and never calls Core when there is one: *started* gives
   the model the result of the first start, and *attempting* tells it that the outcome of the earlier attempt is unknown
@@ -246,6 +250,17 @@ have a form prepared, not started.
   - *A new request after a failed start* has a new tool call, so the ledger does not stop it: when the earlier start
     did reach Core, approving the new one starts a second process. The model was told to have the person check Core
     first; that is all that stands between them.
+  - *The approval card carries no warning.* After an uncertain start the person can be shown a fresh approval, for the
+    new tool call, that says nothing about the first start possibly having reached Core: the warning is only in what
+    the model was told. A follow-up should put it on the card when the conversation holds an *attempting* record for
+    the same workflow.
+  - *A replay of an approved start that arrives without the HITL extension* is answered "this client cannot approve a
+    start, so nothing was started" before the record is read. That is false when the start was made, and it creates
+    nothing by itself, but it can lead the person to a new request.
+  - *Two `start_workflow` calls in one model response* (the same on `main`): the adapters answer only the last call,
+    so every later decision on that conversation fails and it is stuck until the memory is dealt with; and if both
+    were ever approved, both would create, because the tools run in parallel. A follow-up should make the tool
+    sequential and deny the older unanswered calls.
   - *A record of another workflow under the same tool call* fails the turn: call ids are taken to be unique within a
     conversation, so this means something is wrong, and nothing is started.
   - *A fork copies the volume*, so the fork has the pending start together with its ledger: approving the same pending

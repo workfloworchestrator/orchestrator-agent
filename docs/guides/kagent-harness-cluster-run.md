@@ -104,9 +104,11 @@ approval: `input-required`, with a `tool_approval_request` for a `start_workflow
     ```
 
     Without a shell, part B's step 1 answers it: the agent either starts or fails at startup.
-11. From the same shell, check that `/data` allows hard links, which the agent's record of each workflow start needs:
-    `touch /data/gate/link && ln /data/gate/link /data/gate/link.2 && ls -li /data/gate/link*` (both lines show the
-    same inode number). If `ln` fails, every workflow start would fail as "not recorded".
+11. From a shell on the gate's own Actor (a pod without `/data` proves nothing), check that `/data` allows hard
+    links, which the agent's record of each workflow start needs:
+    `touch /data/gate/link && ln /data/gate/link /data/gate/link.2 && ls -li /data/gate/link*; rm -f /data/gate/link /data/gate/link.2`
+    (both lines show the same inode number; the last command removes the test files). If `ln` fails, every workflow
+    start would fail as "not recorded".
 
 ### Record the answers
 

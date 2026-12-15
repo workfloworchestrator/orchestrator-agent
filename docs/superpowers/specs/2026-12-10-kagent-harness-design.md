@@ -35,9 +35,13 @@
 > rewound; one small file per start, never cleaned up. Standalone mode has no ledger: any failure of the approving
 > turn after the start (model error, deadline, cancel, failed commit) shows the approval again. After the fourth
 > review (ruling R31): the start's re-read of its pages after a failed create is guarded, in both modes, so the form
-> always closes and a `ModelRetry` from the re-read cannot make the model retry the start as a new call; with a ledger
-> the failed start tells the model the start may have reached Core and the person must check before asking again;
-> the attempt is placed with a hard link, so `/data` must allow them.
+> closes (also when the re-read fails) and a `ModelRetry` from the re-read cannot make the model retry the start as a
+> new call; with a ledger the failed start tells the model the start may have reached Core and the person must check
+> before asking again; the attempt is placed with a hard link, so `/data` must allow them. Named follow-ups found in
+> that review and not fixed here: a page Core rejects after a failed create is reopened and can lead to a new approval
+> in the same turn; the approval card carries no warning after an uncertain start; two `start_workflow` calls in one
+> model response leave the conversation stuck (the adapters answer only the last call) and, if both were approved,
+> would both create (the same on `main`); a replay without the HITL extension is told "nothing was started".
 
 ## Intent
 
@@ -258,14 +262,14 @@ validated as `session-<uuid>`.
   taken at any boundary contains the turn's memory.
 - **Memory behind kagent is safe for reads; the one Core write is protected by a write-ahead record on `/data`, per
   tool call, so a replayed approval does not start twice** *(added 2026-12-14, after review; fixed the same day,
-  write-ahead after the second review, narrowed after the third, the failure path closed after the fourth)*: a turn
+  write-ahead after the second review, narrowed after the third, the re-read path closed after the fourth)*: a turn
   whose boundary does not settle keeps no memory, also when it already called Core. A failed boundary after an
   approved start leaves the memory at "waiting for approval", and the same start is shown again. The start was
   recorded on `/data` before Core was called, apart from the memory, so approving the same approval again returns the
   recorded result, or says the outcome is unknown, and never calls Core. Only a call that never left the agent removes
   its record; any answer or failure from Core keeps it, and the model is told with the failed start that it may have
-  reached Core (ruling R31). After a failed start the form always closes, also when the page re-read fails, so no
-  fresh approval is asked for. Limits (see the note at the top): a new request is a new tool call, which the ledger
+  reached Core (ruling R31). After a failed start the form closes, also when the page re-read fails, so a failed
+  re-read does not invite a fresh approval (a page Core rejects is reopened and can: see the note at the top). Limits (see the note at the top): a new request is a new tool call, which the ledger
   does not stop (the person is told to check Core first); a failed update after the start, and a refusal that created
   nothing, make a replay "unknown"; a record on disk while the start said "not made" makes a replay a spurious
   "unknown"; an unreadable record blocks the start until an operator looks; `/data` must allow hard links; a fork
