@@ -87,6 +87,9 @@ RUNTIME = RuntimeSettings(
     control_plane_url="http://controller:8083", gateway_url="http://gateway:8084", name="wfo", namespace="ns"
 )
 AUTHORIZED = (("authorization", f"Bearer {TOKEN}"),)
+# The gRPC deadline of a call to the runtime: past the tests' own bound (``substrate_fakes.TIMEOUT``), which then fails
+# the test first, with its own message.
+SEND_DEADLINE = 30.0
 # A caller that can show a person the start to approve: it activated kagent's HITL extension on the call.
 ACTIVATES_HITL = (("a2a-extensions", HITL_EXTENSION_URI),)
 FORM_WORKFLOW, START_CALL, STARTED = "create_port", "call-start-1", "Started create_port."
@@ -267,7 +270,9 @@ class Served:
         if carries is not None:
             json_format.ParseDict(carries, message.metadata)
         request = a2a_pb2.SendMessageRequest(message=message)
-        response: a2a_pb2.SendMessageResponse = await self.client.SendMessage(request, metadata=metadata, timeout=10.0)
+        response: a2a_pb2.SendMessageResponse = await self.client.SendMessage(
+            request, metadata=metadata, timeout=SEND_DEADLINE
+        )
         return response
 
     def calls_of(self, task_id: str) -> list[tuple[Any, ...]]:
@@ -613,7 +618,7 @@ async def test_cancelling_a_running_turn_leaves_no_committed_state_and_no_staged
             await within(agent.started.wait() if when == "during-the-run" else faults.staged.wait())
             task_id = served.created_task_ids()[0]
 
-            await served.client.CancelTask(a2a_pb2.CancelTaskRequest(id=task_id), timeout=10.0)
+            await served.client.CancelTask(a2a_pb2.CancelTaskRequest(id=task_id), timeout=SEND_DEADLINE)
             await within(faults.rolled_back.wait())
             with suppress(grpc.aio.AioRpcError):
                 await within(sending)
@@ -1184,7 +1189,7 @@ async def test_the_lifespan_takes_a_sync_or_an_async_executor_builder(
                             message_id=str(uuid4()), role=a2a_pb2.ROLE_USER, parts=[a2a_pb2.Part(text="ping")]
                         )
                     ),
-                    timeout=10.0,
+                    timeout=SEND_DEADLINE,
                 )
 
     assert len(built) == 1

@@ -25,8 +25,9 @@ from a2a.types import a2a_pb2
 from orchestrator_agent.substrate.controller import ControllerClient
 from orchestrator_agent.substrate.stubs import bootstrap_pb2, bootstrap_pb2_grpc, task_store_pb2, task_store_pb2_grpc
 
-# Bounds every wait, so a regression fails the test instead of hanging it.
-TIMEOUT = 5.0
+# Bounds every wait, so a regression fails the test instead of hanging it. Generous: a loaded CI runner (two cores, or a
+# machine shared with other work) can take seconds for a turn of a real agent run; a passing wait takes no longer.
+TIMEOUT = 20.0
 # How long a wait that timed out keeps cancelling what it waited for, so nothing it started outlives the test.
 STOP_TIMEOUT = 1.0
 _STOP_INTERVAL = 0.05

@@ -23,9 +23,11 @@ turn's memory, so no rollback touches it.
 One file per start: ``<root>/orchestrator-agent/started/<sha256 of the conversation>/<sha256 of the tool call
 id>.json``, holding the ``StartRecord`` (its status, the workflow, the process id and the result the model was told,
 when). The hashes are the whole names, so an id can neither leave the folder nor share a file with another.
-Directories are ``0700`` and files ``0600``, set explicitly whatever the umask; a directory made for the first time is
-synced into its parent. A file is written to a temporary file beside it, synced, renamed over the target and the
-directory synced, so a reader sees the whole record or none; a temporary file a crash left behind is never read.
+Directories are ``0700`` and files ``0600``, set explicitly whatever the umask; each folder on the way is synced into
+its parent on every write. A file is written to a temporary file beside it and synced; an ``attempting`` record is then
+linked to its name (a hard link never replaces a file, so ``/data`` must allow hard links), a ``started`` one renamed
+over it; then the directory is synced. A reader sees the whole record or none; a temporary file a crash left behind is
+never read.
 Nothing is logged but the hashes. The files of started workflows are never removed: a restored or forked volume brings
 back the ledger together with the memory it belongs to. The file operations block, so they run off the event loop.
 """
@@ -101,8 +103,10 @@ class FileStartLedger:
 
     def _write(self, conversation: str, call: str, record: StartRecord) -> None:
         target = self._target(conversation, call)
-        made = [folder for folder in (self._agent_folder, self._folder, target.parent) if make_private(folder)]
-        for folder in made:  # a folder made now is an entry of its parent: synced as a file's rename is
+        for folder in (self._agent_folder, self._folder, target.parent):
+            make_private(folder)
+            # A folder is an entry of its parent, synced as a file's rename is: each time, since a sync that failed
+            # or was cut short when the folder was made is not known to have happened.
             fsync_directory(folder.parent)
         temporary = target.with_name(f"{target.name}{_TEMPORARY}{uuid4().hex}")
         try:

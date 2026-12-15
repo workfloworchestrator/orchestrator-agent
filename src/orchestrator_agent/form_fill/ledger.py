@@ -26,8 +26,9 @@ from the memory:
 Any other failure leaves ``attempting``: core's refusal, a timeout, a dropped connection and an error after core
 created the process all arrive as the same kinds of error, so whether core started the process cannot be told from
 it. The same call approved again finds the record: ``started`` gives the model the same result, ``attempting`` says
-the outcome is unknown and the person must check core. Neither calls core; a new request is a new tool call, which
-starts normally. A rejection of a call with a record says the start was made, or may have been
+the outcome is unknown and the person must check core. Neither calls core. A new request is a new tool call, which
+the ledger does not stop: the failed start that kept its attempt told the model the start may have reached core and
+the person must check it first. A rejection of a call with a record says the start was made, or may have been
 (``form_fill.start``).
 
 This module is the neutral part: the record, the protocol a ledger implements, and the conversation the running turn

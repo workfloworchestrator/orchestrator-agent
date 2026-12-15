@@ -85,9 +85,18 @@ OUTCOME_UNKNOWN_NOTE = (
     "Tell the person to check the workflow's processes in the orchestrator before asking to start it again; do not "
     "offer to start it until they have."
 )
+# Added to what the model is told of a failed start whose attempt the ledger keeps (substrate mode).
+OUTCOME_UNKNOWN_AFTER_FAILURE = (
+    "The start may nevertheless have reached the orchestrator: whether it started the workflow is unknown. Tell the "
+    "person to check the workflow's processes in the orchestrator before asking to start it again; do not offer to "
+    "start it until they have."
+)
 # What the model is told when the start could not be recorded ahead (substrate mode): it was not made.
 NOT_RECORDED = "The start could not be recorded, so it was not made: nothing was started."
-NOT_RECORDED_NOTE = "Tell the person; the form is still complete, so they may approve the start again later."
+NOT_RECORDED_NOTE = (
+    "Tell the person the workflow was not started. If this keeps happening, an operator has to look at the agent's "
+    "volume (it must be writable and allow hard links)."
+)
 
 
 @dataclass
@@ -298,10 +307,15 @@ class FormFillSkill:
             result = await call_tool(CREATE_WORKFLOW_TOOL, args)
         except Exception as exc:
             if is_no_person_token(exc):  # nothing reached core: the run fails, as every call without the person does
-                if key is not None:  # nothing left the agent, so nothing was started: the same call may start again
+                # Nothing left the agent, so nothing was started: the same call may start again. This rests on one
+                # token per MCP session: a session is opened with the person's token or not at all, so the refusal
+                # comes from opening one, before any request of this call is sent.
+                if key is not None:
                     await _forget(*key)
                 raise
-            return await self._failed(state, session, call_tool, exc)
+            told = await self._failed(state, session, call_tool, exc)
+            # With a ledger the attempt is kept: core may have started the process whatever the error said.
+            return {**told, "warning": OUTCOME_UNKNOWN_AFTER_FAILURE} if key is not None else told
         fs.close(session)
         state.form_fill = None
         started = _started(result, session.workflow_key)
@@ -313,12 +327,12 @@ class FormFillSkill:
         self, state: SearchState, session: FormFillSession, call_tool: CallTool, exc: Exception
     ) -> dict[str, Any]:
         """What the model is told of a start that failed: a page core rejects again, or a failed start (form closed)."""
-        if isinstance(
-            exc, ModelRetry
-        ):  # an error from core: if its verdict now rejects a page, that page is open again
-            verdict = await page_of(call_tool, session.workflow_key, session.page_inputs)
-            if verdict.status == "rejected":
-                return self._refused(session, verdict)
+        # An error from core: if its verdict now rejects a page, that page is open again. The verdict is read again
+        # only to say so: when it cannot be read, the start is failed and the form closes, as for any other failure
+        # (a ``ModelRetry`` from the read let through would make the model try the start again, as a new call).
+        verdict = await _verdict_after(call_tool, session) if isinstance(exc, ModelRetry) else None
+        if verdict is not None and verdict.status == "rejected":
+            return self._refused(session, verdict)
         logger.exception("Form-fill: create_workflow failed", workflow=session.workflow_key)
         fs.close(session)
         state.form_fill = None
@@ -345,6 +359,19 @@ class FormFillSkill:
 
 # The updates of a started record that a cancellation of their turn left running (``_record_started``).
 _RECORDING: set[asyncio.Future[None]] = set()
+
+
+async def _verdict_after(call_tool: CallTool, session: FormFillSession) -> WorkflowFormPage | None:
+    """Core's verdict on the accepted pages after a failed start; None when it cannot be read (logged)."""
+    try:
+        return await page_of(call_tool, session.workflow_key, session.page_inputs)
+    except Exception as exc:  # noqa: BLE001 - after a failed start the form closes, whatever this read does
+        logger.warning(
+            "Form-fill: the pages could not be read again after the failed start; the form closes",
+            workflow=session.workflow_key,
+            error=type(exc).__name__,
+        )
+        return None
 
 
 def _close(state: SearchState, session: FormFillSession) -> None:
@@ -422,11 +449,14 @@ async def _record_started(ledger: StartLedger, conversation: str, call_id: str, 
 
 
 def _log_ledger_error(what: str, conversation: str, call_id: str, error: Exception) -> None:
+    """Log a ledger failure by the ids' hashes, the error's type and, for an OS error, its errno and reason."""
     logger.error(
         f"Form-fill: {what}",
         conversation=ledger_digest(conversation),
         call=ledger_digest(call_id),
         error=type(error).__name__,
+        errno=getattr(error, "errno", None),
+        reason=getattr(error, "strerror", None),  # the OS's words for it (no path: the filename is not logged)
     )
 
 

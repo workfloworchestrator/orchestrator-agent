@@ -14,6 +14,7 @@ import os
 os.environ.setdefault("DATABASE_URI", "postgresql://test:test@localhost:5432/test")
 
 import asyncio
+import errno
 import json
 import socket
 import stat
@@ -29,14 +30,24 @@ import pytest
 import uvicorn
 from mcp.server.fastmcp import FastMCP
 from orchestrator.core.schemas.mcp_tools import WorkflowFormPage
-from pydantic_ai import DeferredToolResults, ModelRetry, ToolDenied
+from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, ModelRetry, ToolDenied
 from pydantic_ai.mcp import MCPToolset
-from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    RetryPromptPart,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.ui import StateDeps
 from pydantic_forms.core import FormFieldError
 from structlog.testing import capture_logs
 
 from orchestrator_agent import offload
-from orchestrator_agent.form_fill import build_form_fill_skill
+from orchestrator_agent.form_fill import FormFillCapability, build_form_fill_skill
 from orchestrator_agent.form_fill.ledger import (
     StartLedgerError,
     StartRecord,
@@ -44,7 +55,13 @@ from orchestrator_agent.form_fill.ledger import (
     bind_conversation,
     ledger_digest,
 )
-from orchestrator_agent.form_fill.skill import NOT_RECORDED, OUTCOME_UNKNOWN, FormFillSkill
+from orchestrator_agent.form_fill.skill import (
+    NOT_RECORDED,
+    NOT_RECORDED_NOTE,
+    OUTCOME_UNKNOWN,
+    OUTCOME_UNKNOWN_AFTER_FAILURE,
+    FormFillSkill,
+)
 from orchestrator_agent.form_fill.start import REJECTED, truthful
 from orchestrator_agent.mcp_client import (
     NoPersonTokenError,
@@ -57,13 +74,19 @@ from orchestrator_agent.settings import agent_settings
 from orchestrator_agent.state import ApprovalStop, FormFillSession, FormPhase, SearchState
 from orchestrator_agent.substrate import start_ledger as start_ledger_module
 from orchestrator_agent.substrate.start_ledger import FileStartLedger
-from orchestrator_agent.tool_names import CREATE_WORKFLOW_TOOL, GET_WORKFLOW_FORM_TOOL, START_WORKFLOW_TOOL
+from orchestrator_agent.tool_names import (
+    CREATE_WORKFLOW_TOOL,
+    GET_WORKFLOW_FORM_TOOL,
+    START_WORKFLOW_FORM_TOOL,
+    START_WORKFLOW_TOOL,
+)
 from tests.substrate_fakes import ended, within
 
 PAGES = [{"customer_id": "c-1"}]
 WORKFLOW = "create_port"
 # The client's read timeout per request on the wire: short, and long enough for a loaded machine to open the session.
-READ_TIMEOUT = 1.0
+READ_TIMEOUT = 2.0
+SERVER_START = 10.0  # how long the fake core may take to start serving
 
 
 class Core:
@@ -231,6 +254,7 @@ async def test_any_failure_of_a_call_that_was_sent_leaves_the_attempt_and_a_repl
     replayed = await start(FormFillSkill(ledger=ledger), core, "chat-1", "call-1")
 
     assert first["status"] == "failed"  # as the start without a ledger says it
+    assert first["warning"] == OUTCOME_UNKNOWN_AFTER_FAILURE  # and that it may have reached core all the same
     assert on_disk(tmp_path, "chat-1", "call-1") == "attempting"
     assert replayed["status"] == "unknown" and replayed["reason"] == OUTCOME_UNKNOWN
     assert "check" in replayed["note"]
@@ -252,6 +276,7 @@ async def test_a_page_core_rejects_after_a_refused_start_leaves_the_attempt(tmp_
     told = await within(_start_in(FormFillSkill(ledger=ledger), rejecting, state))
 
     assert told["status"] == "rejected"  # what the start without a ledger tells the model
+    assert told["warning"] == OUTCOME_UNKNOWN_AFTER_FAILURE  # and that the start may have reached core all the same
     assert state.form_fill is not None and state.form_fill.status == FormPhase.GATHERING
     assert on_disk(tmp_path, "chat-1", "call-1") == "attempting"
 
@@ -536,7 +561,7 @@ async def test_a_reader_never_sees_a_record_being_written(tmp_path: Path, monkey
     assert files(tmp_path) == [target]
 
 
-async def test_a_folder_made_for_a_record_is_synced_into_its_parent(
+async def test_every_record_write_syncs_each_folder_into_its_parent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     synced: list[Path] = []
@@ -550,9 +575,10 @@ async def test_a_folder_made_for_a_record_is_synced_into_its_parent(
     synced.clear()
     await within(ledger.put("chat-1", "call-2", record()))
 
-    # The first record makes three folders, each synced into its parent, and then syncs its own rename.
-    assert first == [tmp_path, agent, agent / "started", conversation]
-    assert synced == [conversation]  # the folders exist now: only the rename is synced
+    # Each folder on the way is synced into its parent every time (a sync cut short when it was made is not known to
+    # have happened), and then the record's own entry.
+    every_time = [tmp_path, agent, agent / "started", conversation]
+    assert first == synced == every_time
 
 
 async def test_a_record_removed_is_gone_durably_and_removing_none_is_nothing(
@@ -673,8 +699,12 @@ def wire_core() -> Iterator[WireCore]:
 
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
-    while not server.started:
+    deadline = time.monotonic() + SERVER_START
+    while not server.started and time.monotonic() < deadline:
         time.sleep(0.02)
+    if not server.started:
+        server.should_exit = True
+        pytest.fail(f"the fake core did not start within {SERVER_START} s")
     yield core
     server.should_exit = server.force_exit = True
     thread.join(timeout=5)
@@ -692,24 +722,20 @@ async def _over_the_wire(skill: FormFillSkill, toolset: MCPToolset[Any], told: l
         told.append(await _start_in(skill, toolset.direct_call_tool))
 
 
-FAILED_START: list[str] = ["failed"]  # the start told the model it failed (the form is closed)
-RUN_FAILED: list[str] = []  # the start raised: the run fails, and the turn is rolled back
-
-
 @pytest.mark.parametrize(
-    ("mode", "created", "told_first"),
+    ("mode", "created"),
     [
-        # The start's re-read of its pages after the error has the same short read timeout, which a loaded machine
-        # can exceed as well: then the run fails instead. Either way the outcome is unknown to the agent.
-        pytest.param("timeout", 1, (FAILED_START, RUN_FAILED), id="the-read-timed-out"),
-        # Core is gone for the start's re-read of its pages too: the run fails (the turn is then rolled back).
-        pytest.param("dropped", 1, (RUN_FAILED,), id="the-connection-closed-mid-request"),
-        pytest.param("error-after-create", 1, (FAILED_START,), id="core-500-after-the-create"),
-        pytest.param("refused", 0, (FAILED_START,), id="core-refused-and-created-nothing"),
+        # The start's re-read of its pages after the error may time out as well (a loaded machine): the form closes
+        # as a failed start all the same.
+        pytest.param("timeout", 1, id="the-read-timed-out"),
+        # Core is gone for the start's re-read of its pages too: the form closes as a failed start all the same.
+        pytest.param("dropped", 1, id="the-connection-closed-mid-request"),
+        pytest.param("error-after-create", 1, id="core-500-after-the-create"),
+        pytest.param("refused", 0, id="core-refused-and-created-nothing"),
     ],
 )
 async def test_a_start_that_reached_core_and_failed_on_the_wire_is_never_replayed(
-    tmp_path: Path, wire_core: WireCore, mode: str, created: int, told_first: tuple[list[str], ...]
+    tmp_path: Path, wire_core: WireCore, mode: str, created: int
 ) -> None:
     ledger = FileStartLedger(tmp_path)
     wire_core.mode = mode
@@ -721,8 +747,13 @@ async def test_a_start_that_reached_core_and_failed_on_the_wire_is_never_replaye
     calls_before_the_replay = list(wire_core.calls)
     replayed = await within(_start_in(FormFillSkill(ledger=ledger), Core()))
 
-    assert [first["status"] for first in told] in told_first  # as the start without a ledger ends
-    assert (closed.exception() is None) is bool(told)  # a start that raised failed the run
+    # A failed start, never an error out of the start: a ``ModelRetry`` would be a retry in a real run (the model
+    # calls the start again, as a new call), another error a failed run.
+    [first] = told
+    assert first["status"] == "failed" and first["warning"] == OUTCOME_UNKNOWN_AFTER_FAILURE
+    # Only closing the session of a server that went away fails, and not with a retry.
+    assert not isinstance(closed.exception(), ModelRetry)
+    assert (closed.exception() is None) is (mode != "dropped")
     assert len(wire_core.created) == created
     assert on_disk(tmp_path, "chat-1", "call-1") == "attempting"
     assert replayed["status"] == "unknown" and replayed["reason"] == OUTCOME_UNKNOWN
@@ -822,3 +853,118 @@ async def test_a_denial_cannot_be_given_while_the_calls_record_cannot_be_read() 
 
     with pytest.raises(StartLedgerError):
         await within(truthful(BrokenLedger(read=False), "chat-1", WAITING, denied, confirming()))
+
+
+# --- a page re-read that fails after a failed start: the form closes, and no new approval is asked for -------------
+
+
+class CommitsThenFails:
+    """Core whose ``create_workflow`` commits the process and then errors, and whose page re-read errors too."""
+
+    def __init__(self) -> None:
+        self.created: list[str] = []
+        self.broken = False
+
+    async def direct_call_tool(self, name: str, args: dict[str, Any], **_: Any) -> Any:
+        match name:
+            case "list_workflows":
+                when = "2026-01-01T00:00:00Z"
+                return [
+                    {
+                        "name": WORKFLOW,
+                        "description": WORKFLOW,
+                        "target": "CREATE",
+                        "workflow_id": str(uuid4()),
+                        "created_at": when,
+                    }
+                ]
+            case "get_workflow_form" if self.broken:
+                raise ModelRetry("Connection closed")  # as the MCP client reports a session that went away
+            case "get_workflow_form":
+                return WorkflowFormPage(page=0, complete=True, status="complete").model_dump(mode="json", by_alias=True)
+            case "create_workflow":
+                self.created.append(str(uuid4()))  # core committed the process
+                self.broken = True
+                raise ModelRetry("500 Internal Server Error")  # and then answered with an error
+        raise AssertionError(f"unexpected core tool {name}")
+
+
+@dataclass
+class AsksAgain:
+    """A model that opens the form and starts it, and takes up a retry of the start by calling it again.
+
+    Told of the start, it notes the tools it is still offered and answers in words.
+    """
+
+    told: list[Any] = field(default_factory=list)
+    offered_after: list[str] = field(default_factory=list)
+
+    def __call__(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        last = messages[-1]
+        parts = last.parts if isinstance(last, ModelRequest) else []
+        started = [part for part in parts if isinstance(part, (ToolReturnPart, RetryPromptPart))]
+        match started:
+            case [ToolReturnPart(tool_name=name, content=content)] if name == START_WORKFLOW_TOOL:
+                self.told.append(content)
+                self.offered_after = sorted(tool.name for tool in info.function_tools)
+                return ModelResponse(parts=[TextPart("The start failed.")])
+            case [RetryPromptPart(tool_name=name)] if name == START_WORKFLOW_TOOL:  # the start asked to be retried
+                return ModelResponse(parts=[ToolCallPart(START_WORKFLOW_TOOL, {})])
+            case [ToolReturnPart(tool_name=name)] if name == START_WORKFLOW_FORM_TOOL:
+                return ModelResponse(parts=[ToolCallPart(START_WORKFLOW_TOOL, {})])
+        return ModelResponse(parts=[ToolCallPart(START_WORKFLOW_FORM_TOOL, {"workflow_key": WORKFLOW})])
+
+
+@pytest.mark.parametrize("ledger", [pytest.param(True, id="substrate"), pytest.param(False, id="standalone")])
+async def test_a_failed_start_whose_pages_cannot_be_read_again_closes_the_form_and_asks_no_new_approval(
+    tmp_path: Path, ledger: bool
+) -> None:
+    """Standalone cannot refuse a replay of the same approval (it has no ledger), but no new approval is asked for."""
+    core, model = CommitsThenFails(), AsksAgain()
+    skill = FormFillSkill(ledger=FileStartLedger(tmp_path) if ledger else None)
+    agent: Agent[StateDeps[SearchState], str | DeferredToolRequests] = Agent(
+        FunctionModel(model),
+        deps_type=StateDeps[SearchState],
+        output_type=[str, DeferredToolRequests],
+        capabilities=[FormFillCapability(skill, cast(Any, core))],
+    )
+    deps = StateDeps(SearchState(hitl=True))
+
+    with bind_conversation("chat-1"), capture_logs():
+        paused = await within(agent.run("start create_port", deps=deps))
+        assert isinstance(paused.output, DeferredToolRequests)
+        [call] = paused.output.approvals
+        approved = DeferredToolResults(approvals={call.tool_call_id: True})
+        ended_run = await within(
+            agent.run(message_history=paused.all_messages(), deps=deps, deferred_tool_results=approved)
+        )
+
+    assert isinstance(ended_run.output, str)  # no new approval was asked for
+    assert len(core.created) == 1
+    assert deps.state.form_fill is None and START_WORKFLOW_TOOL not in model.offered_after  # nothing to start again
+    [told] = model.told
+    assert told["status"] == "failed"
+    assert (told.get("warning") == OUTCOME_UNKNOWN_AFTER_FAILURE) is ledger  # standalone tells it as before
+
+
+async def test_a_volume_without_hard_links_starts_nothing_and_says_why(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_links(source: Any, target: Any) -> None:
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(os, "link", no_links)
+    core = Core()
+
+    with capture_logs() as logs:
+        told = await start(FormFillSkill(ledger=FileStartLedger(tmp_path)), core, "chat-1", "call-1")
+
+    assert (told["status"], told["reason"], told["note"]) == ("failed", NOT_RECORDED, NOT_RECORDED_NOTE)
+    assert "hard links" in told["note"] and core.calls == [] and files(tmp_path) == []
+    [error] = [entry for entry in logs if entry["log_level"] == "error"]
+    assert (error["error"], error["errno"], error["reason"]) == (
+        "PermissionError",
+        errno.EPERM,
+        "Operation not permitted",
+    )
+    assert "chat-1" not in json.dumps(error) and "call-1" not in json.dumps(error)
