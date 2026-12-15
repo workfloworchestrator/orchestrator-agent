@@ -101,7 +101,7 @@ The agent as a kagent 1.0 Harness runtime. See [How to run the agent as a kagent
 | Variable | Default | Description |
 | --- | --- | --- |
 | `AGENT_MODE` | `standalone` | `standalone` is the HTTP service with the AG-UI, A2A, chat completions and MCP adapters. `substrate` runs the agent as a kagent BYO runtime: private A2A over gRPC, no inbound authentication and no PostgreSQL (leave `DATABASE_URI` unset). It needs the `substrate` extra, which the `-substrate` image has. Explicit only: never detected. Any other value fails startup |
-| `SUBSTRATE_DATA_DIR` | `/data` | Where substrate mode keeps the conversation memory, under `orchestrator-agent/conversations/`, the record written ahead of each workflow start (so an approval given again never starts it blindly), under `orchestrator-agent/started/`, and the cached kagent bootstrap bundle. Put it on the Actor's persistent volume so that checkpoints and forks carry the memory. Startup fails when it is missing or not writable. Only read in substrate mode |
+| `SUBSTRATE_DATA_DIR` | `/data` | Where substrate mode keeps the conversation memory, under `orchestrator-agent/conversations/`, the record written ahead of each workflow start (so an approval given again never starts it blindly), under `orchestrator-agent/started/` (the volume must allow hard links), and the cached kagent bootstrap bundle. Put it on the Actor's persistent volume so that checkpoints and forks carry the memory. Startup fails when it is missing or not writable. Only read in substrate mode |
 
 Kagent sets `KAGENT_BOOTSTRAP_JSON`, `KAGENT_IDLE_TIMEOUT` and `KAGENT_DRAIN_TIMEOUT` for each Actor; do not set them by
 hand. The Langfuse and OpenTelemetry tracing and the event-loop watchdog are not set up in substrate mode.

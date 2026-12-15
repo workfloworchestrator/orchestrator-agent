@@ -23,7 +23,7 @@
 > leaves it: Core's refusal included, since a timeout, a dropped connection and an error after Core committed the
 > process reach the agent in the same forms as a refusal (pydantic-ai's `ModelRetry`). The same tool call approved
 > again reads the record and never calls Core: `started` returns the recorded result, `attempting` says the outcome is
-> unknown and the person must check Core (a new request is a new tool call and starts normally); a record of another
+> unknown and the person must check Core (a new request is a new tool call, which the ledger does not stop); a record of another
 > workflow, or an inconsistent one, fails the turn. A rejection of a call with a record says the start was made, or
 > may have been, keeping the person's words (ruling R29). Rejected: checking Core before starting (`create_workflow`
 > has no idempotency key, so there is nothing reliable to look up) and committing the memory although the boundary
@@ -33,7 +33,11 @@
 > every later decision on that start, a rejection too, until an operator looks at it; a fork copies the pending start
 > with its ledger, so approving it in both starts twice; a restore rewinds the ledger with the memory while Core is not
 > rewound; one small file per start, never cleaned up. Standalone mode has no ledger: any failure of the approving
-> turn after the start (model error, deadline, cancel, failed commit) shows the approval again.
+> turn after the start (model error, deadline, cancel, failed commit) shows the approval again. After the fourth
+> review (ruling R31): the start's re-read of its pages after a failed create is guarded, in both modes, so the form
+> always closes and a `ModelRetry` from the re-read cannot make the model retry the start as a new call; with a ledger
+> the failed start tells the model the start may have reached Core and the person must check before asking again;
+> the attempt is placed with a hard link, so `/data` must allow them.
 
 ## Intent
 
@@ -252,16 +256,21 @@ validated as `session-<uuid>`.
   (`snapshot_data`), so `read_state`'s tolerance for older shapes is reused.
 - **Ordering:** the state is written before the final event is published and before `SettleTask`, so a checkpoint
   taken at any boundary contains the turn's memory.
-- **Memory behind kagent is safe for reads; the one Core write is protected by a write-ahead record on `/data` so a
-  replayed approval does not start twice** *(added 2026-12-14, after review; fixed the same day, write-ahead after the
-  second review, narrowed after the third)*: a turn whose boundary does not settle keeps no memory, also when it
-  already called Core. A failed boundary after an approved start leaves the memory at "waiting for approval", and the
-  same start is shown again. The start was recorded on `/data` before Core was called, apart from the memory, so
-  approving it again returns the recorded result, or says the outcome is unknown, and never calls Core. Only a call
-  that never left the agent removes its record; any answer or failure from Core keeps it. Limits (see the note at the
-  top): a failed update after the start, and a refusal that created nothing, make a replay "unknown"; an unreadable
-  record blocks the start until an operator looks; a fork copies the pending start with its ledger; a restore rewinds
-  the ledger, not Core; no cleanup.
+- **Memory behind kagent is safe for reads; the one Core write is protected by a write-ahead record on `/data`, per
+  tool call, so a replayed approval does not start twice** *(added 2026-12-14, after review; fixed the same day,
+  write-ahead after the second review, narrowed after the third, the failure path closed after the fourth)*: a turn
+  whose boundary does not settle keeps no memory, also when it already called Core. A failed boundary after an
+  approved start leaves the memory at "waiting for approval", and the same start is shown again. The start was
+  recorded on `/data` before Core was called, apart from the memory, so approving the same approval again returns the
+  recorded result, or says the outcome is unknown, and never calls Core. Only a call that never left the agent removes
+  its record; any answer or failure from Core keeps it, and the model is told with the failed start that it may have
+  reached Core (ruling R31). After a failed start the form always closes, also when the page re-read fails, so no
+  fresh approval is asked for. Limits (see the note at the top): a new request is a new tool call, which the ledger
+  does not stop (the person is told to check Core first); a failed update after the start, and a refusal that created
+  nothing, make a replay "unknown"; a record on disk while the start said "not made" makes a replay a spurious
+  "unknown"; an unreadable record blocks the start until an operator looks; `/data` must allow hard links; a fork
+  copies the pending start with its ledger; a restore rewinds the ledger, not Core; no cleanup. Standalone has no
+  ledger: any failure of the approving turn after the start shows the approval again.
 - With one active turn per Session the merge step (`merge_turn`) is a no-op in this mode.
 - Everything Postgres was used for besides conversation memory (read from `run_turn`'s use of `db.session`) is decided
   by the builder. **Preferred:** if nothing else needs it, `DATABASE_URI` is not required in substrate mode, which

@@ -53,6 +53,11 @@ design (no `/data`, no person-token carrier, the gateway rejects the runtime), s
 
    **Answer:**
 
+9. Does `/data` allow hard links (`ln` of a file on `/data` works; the agent places the record of each workflow start
+   with one)?
+
+   **Answer:**
+
 ## Decision
 
 **Continue with Task 9 / revise the design:**

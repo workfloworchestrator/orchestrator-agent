@@ -199,7 +199,8 @@ have a form prepared, not started.
   **not yet confirmed on a cluster**. Step 9 of the [acceptance run](kagent-harness-cluster-run.md#b-the-acceptance-run)
   observes only the first case (the SDK's own `failed`); the second cannot be provoked on purpose with the gate, so
   it stays unverified until it is seen, and it is the worse of the two.
-- **An approved start is recorded ahead, apart from the memory: approving it again never starts it blindly.** The
+- **An approved start is recorded ahead, per tool call, apart from the memory: approving the same approval again
+  never starts it blindly, and a new request is told the outcome of an earlier failed one is unknown.** The
   memory may be behind kagent: that is safe for reads, and the one write to Core is protected by a write-ahead record
   on `/data`. The case it covers: the person approves; the turn calls `create_workflow` and Core starts the process;
   the turn then fails after all (its boundary `UpdateTask` or its commit fails), so the task store discards the turn's
@@ -207,23 +208,28 @@ have a form prepared, not started.
   next send shows the same start again, for the same tool call.
 
   The record is `<SUBSTRATE_DATA_DIR>/orchestrator-agent/started/<sha256 of the conversation>/<sha256 of the tool call
-  id>.json` (mode `0600`, folders `0700`; written to a temporary file, synced and renamed). It holds the workflow, the
-  status, and once started the process id and the result the model was told; no token and no other value. It is
-  written in two steps:
+  id>.json` (mode `0600`, folders `0700`; written to a temporary file and synced, then linked or renamed into place;
+  each folder on the way is synced too). The attempt is placed with a hard link, so **`/data` must allow hard links**:
+  without them every start fails as "not recorded" (nothing is started; the log names the OS error). It holds the
+  workflow, the status, and once started the process id and the result the model was told; no token and no other
+  value. It is written in two steps:
 
   1. Before `create_workflow` is called, an *attempting* record, written only where the call has none. When it cannot
      be written, nothing is started: the model is told the start was not made, and the form stays complete.
   2. When Core answered with a process, the record becomes *started*. It is removed only when the call never left the
-     agent (no person's token: nothing was sent). Every other outcome leaves it *attempting*: any answer from Core
-     that is no process, Core's own refusal included, and a timeout, a dropped connection, a 5xx or a cancelled turn
-     or crash. On the wire these look alike, and Core may have created the process before the error, so whether it
-     did cannot be told.
+     agent (no person's token: nothing was sent, which holds because an MCP session is opened with the person's token
+     or not at all). Every other outcome leaves it *attempting*: any answer from Core that is no process, Core's own
+     refusal included, and a timeout, a dropped connection, a 5xx or a cancelled turn or crash. On the wire these look
+     alike, and Core may have created the process before the error, so whether it did cannot be told. So the model is
+     told, with the failed start, that the start may nevertheless have reached Core and that the person must check
+     Core's processes before asking again. After a failed start the form always closes, also when Core's verdict on
+     its pages cannot be read again: no fresh approval is asked for in that turn.
 
   Approving the same start again then reads the record first and never calls Core when there is one: *started* gives
   the model the result of the first start, and *attempting* tells it that the outcome of the earlier attempt is unknown
   and that the person must check the workflow's processes in Core before asking again; the form closes in both cases.
   So a start Core refused, which created nothing, also blocks a replay of that same approval: that is the safe side. A
-  new request is a new tool call and starts normally, so the person can simply ask again. A **rejection** of a start
+  new request is a new tool call and is not blocked; the person was told to check Core first. A **rejection** of a start
   that has a record tells the truth too: the model is told the start had already been made (with its process id), or
   that its outcome is unknown, instead of "nothing was started", and what the person wrote with the rejection is kept.
   What remains:
@@ -237,6 +243,9 @@ have a form prepared, not started.
   - *A record that is on disk although the start said it was not* is possible: when syncing its folder fails after the
     record was written, or the turn is cancelled right then, the model is told the start was not made, while the
     *attempting* record exists. A replay of that call then says "outcome unknown": false, but safe.
+  - *A new request after a failed start* has a new tool call, so the ledger does not stop it: when the earlier start
+    did reach Core, approving the new one starts a second process. The model was told to have the person check Core
+    first; that is all that stands between them.
   - *A record of another workflow under the same tool call* fails the turn: call ids are taken to be unique within a
     conversation, so this means something is wrong, and nothing is started.
   - *A fork copies the volume*, so the fork has the pending start together with its ledger: approving the same pending

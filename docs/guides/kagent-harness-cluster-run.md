@@ -104,11 +104,14 @@ approval: `input-required`, with a `tool_approval_request` for a `start_workflow
     ```
 
     Without a shell, part B's step 1 answers it: the agent either starts or fails at startup.
+11. From the same shell, check that `/data` allows hard links, which the agent's record of each workflow start needs:
+    `touch /data/gate/link && ln /data/gate/link /data/gate/link.2 && ls -li /data/gate/link*` (both lines show the
+    same inode number). If `ln` fails, every workflow start would fail as "not recorded".
 
 ### Record the answers
 
 Fill in `docs/superpowers/specs/2026-12-10-kagent-harness-gate-results.md`: the date, the cluster and kagent version,
-the gate image digest and who ran it, then these eight questions. If an answer contradicts the design (no `/data`, no
+the gate image digest and who ran it, then these nine questions. If an answer contradicts the design (no `/data`, no
 carrier for the person's token, the gateway rejects the runtime), stop and revise the design before going on.
 
 | # | Question | Where you see it |
@@ -121,6 +124,7 @@ carrier for the person's token, the gateway rejects the runtime), stop and revis
 | 6 | Does a concurrent second send get the busy refusal (`session already has active work`)? | Step 6 |
 | 7 | Workflow approval: does kagent activate the HITL extension on the send (`hitl: extension=True` on the `approve` message) and show its `tool_approval_request` to the person? Does the answer come back on the **same task**, with the extension activated again (`extension=True` on the reply's `hitl:` line), the decision under the extension's URI (`metadata={'https://kagent.dev/extensions/hitl/v1': {'approvals': [...], 'type': 'str'}}`), and the person's bearer (its `iss`) on the reply's `headers:` line? | Step 9; the `hitl:` and `headers:` lines of `log.txt` |
 | 8 | Does Core accept a tool listing without a token (the startup check, with `OAUTH2_OUTBOUND_ACTIVE=false`)? | Step 10; or part B's step 1 |
+| 9 | Does `/data` allow hard links (the record of each workflow start is placed with one)? | Step 11 |
 
 The gate writes the headers and the probe results to `/data/gate/log.txt`, and only the line count comes back in the
 reply, so you need a way to read that file on the Actor (a shell into it, or a mounted snapshot). If your cluster
