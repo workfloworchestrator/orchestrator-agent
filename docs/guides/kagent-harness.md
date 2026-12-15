@@ -211,27 +211,38 @@ have a form prepared, not started.
   status, and once started the process id and the result the model was told; no token and no other value. It is
   written in two steps:
 
-  1. Before `create_workflow` is called, an *attempting* record. When it cannot be written, nothing is started: the
-     model is told the start was not made, and the form stays complete.
-  2. Once Core answered: with a process, the record becomes *started*; with a refusal (Core started nothing), it is
-     removed, so the same call may start later. When no answer arrives (a lost connection, a timeout, a cancelled
-     turn, a crash) it stays *attempting*.
+  1. Before `create_workflow` is called, an *attempting* record, written only where the call has none. When it cannot
+     be written, nothing is started: the model is told the start was not made, and the form stays complete.
+  2. When Core answered with a process, the record becomes *started*. It is removed only when the call never left the
+     agent (no person's token: nothing was sent). Every other outcome leaves it *attempting*: any answer from Core
+     that is no process, Core's own refusal included, and a timeout, a dropped connection, a 5xx or a cancelled turn
+     or crash. On the wire these look alike, and Core may have created the process before the error, so whether it
+     did cannot be told.
 
   Approving the same start again then reads the record first and never calls Core when there is one: *started* gives
   the model the result of the first start, and *attempting* tells it that the outcome of the earlier attempt is unknown
   and that the person must check the workflow's processes in Core before asking again; the form closes in both cases.
-  A **rejection** of a start that has a record tells the truth too: the model is told the start had already been made
-  (with its process id), or that its outcome is unknown, instead of "nothing was started". What remains:
+  So a start Core refused, which created nothing, also blocks a replay of that same approval: that is the safe side. A
+  new request is a new tool call and starts normally, so the person can simply ask again. A **rejection** of a start
+  that has a record tells the truth too: the model is told the start had already been made (with its process id), or
+  that its outcome is unknown, instead of "nothing was started", and what the person wrote with the rejection is kept.
+  What remains:
   - *An update that fails after Core started the process* leaves the *attempting* record: the result still goes to the
     model, the failure is logged as an error (with the hashes only), and approving the start again is refused as
     "outcome unknown", not started a second time.
-  - *A record that cannot be read* (damaged, or not a file) fails every later approval of that start, which is never
-    made blindly, until an operator looks at the file in `<SUBSTRATE_DATA_DIR>/orchestrator-agent/started/` (the log
-    names its hashed path). Removing it means the next approval starts the workflow; first check Core's processes.
+  - *A record that cannot be read* (damaged, not a file, or not a consistent record) fails every later decision on that
+    start, a rejection as well as an approval: it is never made blindly, and the person cannot reject it either, until
+    an operator looks at the file in `<SUBSTRATE_DATA_DIR>/orchestrator-agent/started/` (the log names its hashed
+    path). Removing it means the next approval starts the workflow; first check Core's processes.
+  - *A record that is on disk although the start said it was not* is possible: when syncing its folder fails after the
+    record was written, or the turn is cancelled right then, the model is told the start was not made, while the
+    *attempting* record exists. A replay of that call then says "outcome unknown": false, but safe.
   - *A record of another workflow under the same tool call* fails the turn: call ids are taken to be unique within a
     conversation, so this means something is wrong, and nothing is started.
   - *A fork copies the volume*, so the fork has the pending start together with its ledger: approving the same pending
-    start in the original Session and in the fork starts the workflow twice, once in each.
+    start in the original Session and in the fork starts the workflow twice, once in each. Within one volume, two
+    turns cannot both start one call: the *attempting* record is written only where there is none (one turn per
+    Session is the rule anyway).
   - *A restore rewinds the ledger with the memory*, because both are on `/data`; Core is not rewound. Restoring a
     checkpoint taken before a start and approving it again starts another process. That is inherent to restores.
   - The ledger grows by one small file per started workflow and is never cleaned up.

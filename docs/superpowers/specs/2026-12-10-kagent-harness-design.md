@@ -15,18 +15,23 @@
 > and runs always use the person's token. What stays unconfirmed is only whether Core accepts that tokenless tool
 > listing (a 401 or 403 fails startup; `verify_tool_contract` skips only transport errors); the gate checks it
 > (question 8). The double start after a failed boundary (§6) is fixed by an effect ledger (ruling R26), made
-> write-ahead after review (ruling R28): before `create_workflow`, an `attempting` record is written durably on `/data`
-> (`orchestrator-agent/started/<sha256(conversation)>/<sha256(tool call id)>.json`, atomic, outside the staged
-> memory); Core's answer makes it `started` (process id and the exact result the model was told) or removes it (Core
-> refused: nothing was created), and an answer that never came leaves it. The same tool call approved again reads the
-> record and never calls Core: `started` returns the recorded result, `attempting` says the outcome is unknown and the
-> person must check Core; a record of another workflow fails the turn. A rejection of a call with a record says the
-> start was made, or may have been (ruling R29). Rejected: checking Core before starting (`create_workflow` has no
-> idempotency key, so there is nothing reliable to look up) and committing the memory although the boundary failed
-> (memory would then be ahead of kagent's task for everything else). Limits: a write of the attempt that fails starts
-> nothing; an update that fails after the start leaves `attempting`, so a replay is refused as unknown; an unreadable
-> record fails every later approval of that start until an operator looks at it; a fork copies the pending start with
-> its ledger, so approving it in both starts twice; a restore rewinds the ledger with the memory while Core is not
+> write-ahead after review (ruling R28), with its classification narrowed after a second review (ruling R30):
+> before `create_workflow`, an `attempting` record is written durably on `/data`
+> (`orchestrator-agent/started/<sha256(conversation)>/<sha256(tool call id)>.json`, atomic, only where the call has no
+> record, outside the staged memory); a process Core answered makes it `started` (process id and the exact result the
+> model was told). It is removed only when the call never left the agent (no person's token). Any other outcome
+> leaves it: Core's refusal included, since a timeout, a dropped connection and an error after Core committed the
+> process reach the agent in the same forms as a refusal (pydantic-ai's `ModelRetry`). The same tool call approved
+> again reads the record and never calls Core: `started` returns the recorded result, `attempting` says the outcome is
+> unknown and the person must check Core (a new request is a new tool call and starts normally); a record of another
+> workflow, or an inconsistent one, fails the turn. A rejection of a call with a record says the start was made, or
+> may have been, keeping the person's words (ruling R29). Rejected: checking Core before starting (`create_workflow`
+> has no idempotency key, so there is nothing reliable to look up) and committing the memory although the boundary
+> failed (memory would then be ahead of kagent's task for everything else). Limits: a write of the attempt that fails
+> starts nothing; an update that fails after the start leaves `attempting`, so a replay is refused as unknown; a
+> refusal that created nothing also refuses a replay of that call (safe over convenient); an unreadable record fails
+> every later decision on that start, a rejection too, until an operator looks at it; a fork copies the pending start
+> with its ledger, so approving it in both starts twice; a restore rewinds the ledger with the memory while Core is not
 > rewound; one small file per start, never cleaned up. Standalone mode has no ledger: any failure of the approving
 > turn after the start (model error, deadline, cancel, failed commit) shows the approval again.
 
@@ -249,12 +254,14 @@ validated as `session-<uuid>`.
   taken at any boundary contains the turn's memory.
 - **Memory behind kagent is safe for reads; the one Core write is protected by a write-ahead record on `/data` so a
   replayed approval does not start twice** *(added 2026-12-14, after review; fixed the same day, write-ahead after the
-  second review)*: a turn whose boundary does not settle keeps no memory, also when it already called Core. A failed
-  boundary after an approved start leaves the memory at "waiting for approval", and the same start is shown again.
-  The start was recorded on `/data` before Core was called, apart from the memory, so approving it again returns the
-  recorded result, or says the outcome is unknown, and never calls Core. Limits (see the note at the top): a failed
-  update after the start makes a replay "unknown"; an unreadable record blocks the start until an operator looks;
-  a fork copies the pending start with its ledger; a restore rewinds the ledger, not Core; no cleanup.
+  second review, narrowed after the third)*: a turn whose boundary does not settle keeps no memory, also when it
+  already called Core. A failed boundary after an approved start leaves the memory at "waiting for approval", and the
+  same start is shown again. The start was recorded on `/data` before Core was called, apart from the memory, so
+  approving it again returns the recorded result, or says the outcome is unknown, and never calls Core. Only a call
+  that never left the agent removes its record; any answer or failure from Core keeps it. Limits (see the note at the
+  top): a failed update after the start, and a refusal that created nothing, make a replay "unknown"; an unreadable
+  record blocks the start until an operator looks; a fork copies the pending start with its ledger; a restore rewinds
+  the ledger, not Core; no cleanup.
 - With one active turn per Session the merge step (`merge_turn`) is a no-op in this mode.
 - Everything Postgres was used for besides conversation memory (read from `run_turn`'s use of `db.session`) is decided
   by the builder. **Preferred:** if nothing else needs it, `DATABASE_URI` is not required in substrate mode, which
