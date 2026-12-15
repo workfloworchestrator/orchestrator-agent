@@ -42,6 +42,7 @@ ALREADY_STARTED = (
     "{process_id} for it earlier. The agent cannot undo that, so the rejection did not stop it. The form is closed. "
     "Tell the person, and do not offer to start the workflow again."
 )
+WROTE = "With the rejection the person wrote:"
 OUTCOME_UNKNOWN_DENIED = (
     "The person did not approve this start, but it had already been attempted, and whether the orchestrator started "
     "the workflow is unknown. The form is closed. Tell the person to check the workflow's processes in the "
@@ -91,10 +92,12 @@ async def truthful(
 
     A denial of a call the ledger has a record of cannot stop that start; the model is told the start was made (with
     its process) or that its outcome is unknown, and the form closes. A denial without a record, and an approval, are
-    left as they are. A record that cannot be read, or names another workflow, raises: the turn fails.
+    left as they are. What the person wrote with the rejection is kept. A record that cannot be read, or names another
+    workflow, raises: the turn fails, so a person cannot reject a start whose record is unreadable either.
     """
     call, stop = waiting
-    if not isinstance(decided.approvals.get(call.tool_call_id), ToolDenied):
+    denied = decided.approvals.get(call.tool_call_id)
+    if not isinstance(denied, ToolDenied):
         return decided
     record = checked(await ledger.get(conversation, call.tool_call_id), stop.workflow_key)
     if record is None:
@@ -107,7 +110,9 @@ async def truthful(
         if record.status == STARTED
         else OUTCOME_UNKNOWN_DENIED
     )
-    return DeferredToolResults(approvals={call.tool_call_id: ToolDenied(told)})
+    # What the person wrote with the rejection still reaches the model.
+    wrote = denied.message.removeprefix(NOT_APPROVED).strip() if denied.message.startswith(NOT_APPROVED) else ""
+    return DeferredToolResults(approvals={call.tool_call_id: ToolDenied(f"{told} {WROTE} {wrote}" if wrote else told)})
 
 
 def question(stop: ApprovalStop) -> str:

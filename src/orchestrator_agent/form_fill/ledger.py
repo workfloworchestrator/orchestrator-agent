@@ -11,7 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The starts a conversation made, kept apart from its memory: a replayed approval does not start a workflow twice.
+"""The starts a conversation made, kept apart from its memory: a replayed approval never calls core again.
 
 The start of a workflow is the one write the agent makes to core. Where a turn's memory can be discarded after the
 turn ran (substrate mode discards it when kagent's task does not settle), the memory may go back to "waiting for the
@@ -21,11 +21,14 @@ from the memory:
 
 - before ``create_workflow`` is called, an ``attempting`` record (the start is not made without it);
 - once core answered with a process, a ``started`` record with the result the model was told;
-- once core answered that it started nothing, no record (the same call may start again).
+- once the call is known never to have left the agent (no person's token), no record (the same call may start again).
 
-The same call approved again finds the record: ``started`` gives the model the same result, ``attempting`` (core's
-answer never arrived: a crash, a cancel, a lost connection) says the outcome is unknown and starts nothing. Neither
-calls core. A rejection of a call with a record says the start was made, or may have been (``form_fill.start``).
+Any other failure leaves ``attempting``: core's refusal, a timeout, a dropped connection and an error after core
+created the process all arrive as the same kinds of error, so whether core started the process cannot be told from
+it. The same call approved again finds the record: ``started`` gives the model the same result, ``attempting`` says
+the outcome is unknown and the person must check core. Neither calls core; a new request is a new tool call, which
+starts normally. A rejection of a call with a record says the start was made, or may have been
+(``form_fill.start``).
 
 This module is the neutral part: the record, the protocol a ledger implements, and the conversation the running turn
 belongs to (``bind_conversation``, bound by ``turn.run_turn``). The skill takes no ledger by default (standalone
@@ -41,7 +44,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any, Final, Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
 
 ATTEMPTING: Final = "attempting"
 STARTED: Final = "started"
@@ -57,6 +60,15 @@ class StartRecord(BaseModel):
     process_id: str | None = None  # the process core started; None while attempting, or when core's answer had none
     result: dict[str, Any] | None = None  # exactly what the start returned to the model, once started
     recorded_at: datetime
+
+    @model_validator(mode="after")
+    def _consistent(self) -> StartRecord:
+        """An ``attempting`` record has no process or result; a ``started`` one has its result. Else: unreadable."""
+        if self.status == ATTEMPTING and (self.process_id is not None or self.result is not None):
+            raise ValueError("an attempting record holds no process and no result")
+        if self.status == STARTED and self.result is None:
+            raise ValueError("a started record holds the result the model was told")
+        return self
 
     @classmethod
     def attempting(cls, workflow_key: str) -> StartRecord:
@@ -82,16 +94,24 @@ class StartLedger(Protocol):
         ...
 
     async def put(self, conversation: str, call_id: str, record: StartRecord) -> None:
-        """Record the start this call is making or made, durably, before the start goes on."""
+        """Record the start this call is making or made, durably, before the start goes on.
+
+        An ``attempting`` record is written only where there is none: with one there already, this raises
+        ``StartRecordExistsError`` (another turn on the same volume is making, or made, the start).
+        """
         ...
 
     async def delete(self, conversation: str, call_id: str) -> None:
-        """Forget the call's record, durably: core answered that it started nothing. No record: nothing to do."""
+        """Forget the call's record, durably: the call never left the agent. No record: nothing to do."""
         ...
 
 
 class StartLedgerError(Exception):
     """The ledger cannot tell whether a start was made already: the start is not made, and the turn fails."""
+
+
+class StartRecordExistsError(StartLedgerError):
+    """An ``attempting`` record was to be written where the call has a record already: that record decides."""
 
 
 def checked(record: StartRecord | None, workflow_key: str) -> StartRecord | None:
@@ -130,6 +150,7 @@ __all__ = [
     "StartLedger",
     "StartLedgerError",
     "StartRecord",
+    "StartRecordExistsError",
     "bind_conversation",
     "bound_conversation",
     "checked",

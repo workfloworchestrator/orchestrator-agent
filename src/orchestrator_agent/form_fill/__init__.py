@@ -26,7 +26,7 @@ from orchestrator_agent.form_fill.skill import FormFillSkill
 
 
 def build_form_fill_skill(ledger: StartLedger | None = None) -> FormFillSkill:
-    """The skill as configured; with a ``ledger`` its approved starts are recorded, so a replay does not start twice."""
+    """The skill as configured; with a ``ledger`` its starts are recorded ahead, so a replay never calls core again."""
     return FormFillSkill(ledger=ledger)
 
 

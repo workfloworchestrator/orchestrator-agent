@@ -16,8 +16,9 @@
 A turn whose kagent task does not settle keeps no memory (``task_store``'s ``ON_UNSETTLED`` rollback), also when it
 already started a workflow in core: the memory is back at "waiting for approval", and the start is shown again. This
 ledger is what keeps that second approval from starting a second process (``form_fill.ledger``). Its record is written
-ahead, before ``create_workflow`` is called (``attempting``), and replaced once core answered (``started``, or removed
-when core started nothing); it is not part of the turn's memory, so no rollback touches it.
+ahead, before ``create_workflow`` is called (``attempting``, only where the call has no record), and replaced once core
+answered with a process (``started``); it is removed only when the call never left the agent. It is not part of the
+turn's memory, so no rollback touches it.
 
 One file per start: ``<root>/orchestrator-agent/started/<sha256 of the conversation>/<sha256 of the tool call
 id>.json``, holding the ``StartRecord`` (its status, the workflow, the process id and the result the model was told,
@@ -38,7 +39,13 @@ from uuid import uuid4
 import structlog
 from pydantic import ValidationError
 
-from orchestrator_agent.form_fill.ledger import StartLedgerError, StartRecord, ledger_digest
+from orchestrator_agent.form_fill.ledger import (
+    ATTEMPTING,
+    StartLedgerError,
+    StartRecord,
+    StartRecordExistsError,
+    ledger_digest,
+)
 from orchestrator_agent.offload import off_loop
 from orchestrator_agent.substrate.files import PRIVATE_FILE, fsync_directory, make_private
 
@@ -105,10 +112,20 @@ class FileStartLedger:
                 written.write(record.model_dump_json().encode("utf-8"))
                 written.flush()
                 os.fsync(written.fileno())
-            os.replace(temporary, target)
+            if record.status == ATTEMPTING:  # only where the call has no record: a link never replaces a file
+                try:
+                    os.link(temporary, target)
+                except FileExistsError:
+                    raise StartRecordExistsError(f"the start record {conversation}/{call} exists already") from None
+                temporary.unlink()
+            else:
+                os.replace(temporary, target)
         except Exception:
             temporary.unlink(missing_ok=True)
             raise
+        # From here the record is in place. A failure to sync the folder (or a cancellation of the turn while this
+        # runs) makes the start report "not recorded, nothing started" for an attempt that is on disk: a replay of the
+        # call then says "outcome unknown", which is false but safe.
         fsync_directory(target.parent)
         logger.info("A start is recorded", record=record.status, conversation=conversation, call=call)
 
@@ -119,4 +136,4 @@ class FileStartLedger:
         except FileNotFoundError:
             return
         fsync_directory(target.parent)
-        logger.info("A start's record is removed: core started nothing", conversation=conversation, call=call)
+        logger.info("A start's record is removed: the call never left the agent", conversation=conversation, call=call)

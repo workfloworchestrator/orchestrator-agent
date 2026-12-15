@@ -432,6 +432,7 @@ async def test_a_rejection_of_a_start_made_already_says_so(
     denial = model.told[-1]
     assert rejected.task.status.state == COMPLETED
     assert told in denial and "nothing was started" not in denial
+    assert (reason in denial) if reason else ("wrote" not in denial)  # the person's own words still reach the model
     if before == "started":
         assert record["process_id"] in denial  # the process the person has to know about
     assert len(core.created) == (1 if before == "started" else 0)  # the rejection called core for nothing
