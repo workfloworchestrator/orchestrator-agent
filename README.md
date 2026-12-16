@@ -44,6 +44,15 @@ before starting it. Services on separate hosts or container addresses can each u
 docker compose up --build
 ```
 
+## kagent Harness
+
+With `AGENT_MODE=substrate` the same image runs as a [kagent](https://kagent.dev/docs/kagent) 1.0 BYO runtime (a
+`Harness`), so each conversation is a Session that can be snapshotted, checkpointed and forked; the conversation
+memory then lives under `/data` instead of PostgreSQL. It needs the `substrate` extra (the `-substrate` image tag).
+The manifests are in [`deploy/kagent/`](deploy/kagent/). It has not run on a cluster yet; see
+[How to run the agent as a kagent Harness](docs/guides/kagent-harness.md) and the
+[cluster runbook](docs/guides/kagent-harness-cluster-run.md).
+
 ## Demos
 
 ```bash
@@ -118,7 +127,7 @@ development setting.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `DATABASE_URI` | *(required)* | PostgreSQL connection URI for the WFO database |
+| `DATABASE_URI` | *(required in standalone mode)* | PostgreSQL connection URI for the WFO database. Unset in [substrate mode](docs/reference/configuration.md#substrate-mode), which does not use PostgreSQL |
 | `WFO_CORE_MCP_URL` | `http://localhost:8080/mcp` | URL of orchestrator-core's MCP server (serves the domain tools the agent calls) |
 | `WFO_CORE_API_URL` | *(derived)* | Base URL of core's REST API, where a chat's export file is fetched from. Unset: the origin of `WFO_CORE_MCP_URL` |
 | `BASE_URL` | `http://localhost:8080` | Public URL of this agent service |

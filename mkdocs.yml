@@ -21,6 +21,8 @@ nav:
       - How to trace the agent: guides/tracing.md
       - How to benchmark prompt and model changes: guides/evals.md
       - How to add an evaluation case: guides/add-eval-case.md
+      - How to run the agent as a kagent Harness: guides/kagent-harness.md
+      - 'Runbook: check the kagent Harness on a cluster': guides/kagent-harness-cluster-run.md
   - How it works:
       - How the agent fits on top of Orchestrator Core: explanation/index.md
       - Authentication and authorization: explanation/auth.md

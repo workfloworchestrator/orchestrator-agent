@@ -12,10 +12,10 @@
 # limitations under the License.
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any, cast
+from typing import Any, Protocol, cast
 from uuid import UUID
 from weakref import WeakValueDictionary
 
@@ -243,6 +243,39 @@ def snapshot_data(state: SearchState, sequence: int) -> dict[str, Any]:
     return {"state": state.model_dump(mode="json"), "sequence": sequence}
 
 
+class StatePersistence(Protocol):
+    """What a turn needs of its conversation's memory: read it, stage the turn's state, make it durable (or not)."""
+
+    async def load_thread(self) -> StoredThread | None:
+        """The conversation's latest state; None when there is none (or it cannot be read)."""
+        ...
+
+    async def save_turn(self, state: SearchState, base: StoredThread | None) -> SearchState:
+        """Stage the state a turn ended with, started from ``base``; the state that will be committed."""
+        ...
+
+    async def commit(self) -> None:
+        """Make the saved turn durable."""
+        ...
+
+    async def rollback(self) -> None:
+        """Forget the saved turn."""
+        ...
+
+
+class StateBackend(Protocol):
+    """Where the conversations' memory lives: one ``StatePersistence`` per turn."""
+
+    def open(self, conversation: str, run_id: UUID) -> StatePersistence:
+        """The persistence of one turn (``run_id``) of ``conversation``."""
+        ...
+
+    @property
+    def run_session(self) -> Session | None:
+        """The session ``run_turn`` records its run in; None when the backend keeps no run records."""
+        ...
+
+
 # How often a save asks again for the thread's database lock while a turn on another pod holds it.
 SAVE_LOCK_POLL_SECONDS = 0.05
 
@@ -264,6 +297,14 @@ class PostgresStatePersistence:
         self.run_id = run_id
         self.session = session
         self._sequence_counter = 0
+
+    async def commit(self) -> None:
+        """Commit the session: the saved turn becomes durable, and the thread's lock is released."""
+        self.session.commit()
+
+    async def rollback(self) -> None:
+        """Roll the session back: the saved turn is forgotten, and the thread's lock is released."""
+        self.session.rollback()
 
     async def snapshot(self, state: SearchState) -> None:
         """Save a state snapshot to PostgreSQL.
@@ -380,3 +421,25 @@ class PostgresStatePersistence:
         return StoredThread(
             thread_id=self.thread_id, agent_type=agent_type, updated_at=db_snapshot.created_at, state=state
         )
+
+
+class PostgresStateBackend:
+    """The conversations' memory in the database of orchestrator-core, through its request-scoped session.
+
+    ``persistence_factory`` makes each turn's persistence, called with the keywords ``thread_id``, ``run_id`` and
+    ``session``; by default a :class:`PostgresStatePersistence`.
+    """
+
+    def __init__(self, persistence_factory: Callable[..., StatePersistence] | None = None) -> None:
+        self._persistence_factory: Callable[..., StatePersistence] = persistence_factory or PostgresStatePersistence
+
+    def open(self, conversation: str, run_id: UUID) -> StatePersistence:
+        from orchestrator.core.db import db
+
+        return self._persistence_factory(thread_id=conversation, run_id=run_id, session=db.session)
+
+    @property
+    def run_session(self) -> Session:
+        from orchestrator.core.db import db
+
+        return cast("Session", db.session)

@@ -20,13 +20,14 @@ client shows as it shows any approval (over AG-UI, an interrupt).
 """
 
 from orchestrator_agent.form_fill.capability import FormFillCapability
+from orchestrator_agent.form_fill.ledger import StartLedger
 from orchestrator_agent.form_fill.pages import CallTool
 from orchestrator_agent.form_fill.skill import FormFillSkill
 
 
-def build_form_fill_skill() -> FormFillSkill:
-    """The skill as configured."""
-    return FormFillSkill()
+def build_form_fill_skill(ledger: StartLedger | None = None) -> FormFillSkill:
+    """The skill as configured; with a ``ledger`` its starts are recorded ahead, so a replay never calls core again."""
+    return FormFillSkill(ledger=ledger)
 
 
-__all__ = ["CallTool", "FormFillCapability", "FormFillSkill", "build_form_fill_skill"]
+__all__ = ["CallTool", "FormFillCapability", "FormFillSkill", "StartLedger", "build_form_fill_skill"]

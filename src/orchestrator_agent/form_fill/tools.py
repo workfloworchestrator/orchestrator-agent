@@ -181,7 +181,7 @@ class PageToolset(AbstractToolset[FormDeps]):
         if name == CANCEL_FORM_TOOL:
             return self.skill.cancel(state)
         if name == START_WORKFLOW_TOOL:
-            return await self.skill.start(state, core, approved=ctx.tool_call_approved)
+            return await self.skill.start(state, core, approved=ctx.tool_call_approved, call_id=ctx.tool_call_id)
         if name == SUBMIT_PAGE_TOOL:
             return await self.skill.submit(session, core, tool_args)
         if name == SEARCH_OPTIONS_TOOL:

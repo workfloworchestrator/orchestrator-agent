@@ -50,6 +50,7 @@ from sqlalchemy.orm import Session
 from orchestrator_agent.agent import new_deps
 from orchestrator_agent.artifacts import QueryArtifact, RenderedBlock, ToolArtifact
 from orchestrator_agent.form_fill import session as fs
+from orchestrator_agent.form_fill.ledger import bind_conversation
 from orchestrator_agent.form_fill.pages import approval
 from orchestrator_agent.form_fill.start import answer, pending_start
 from orchestrator_agent.mcp_client import bind_outbound_token
@@ -210,6 +211,27 @@ class ConversationLocks:
         return retried
 
 
+class SingleSessionTurns(ConversationLocks):
+    """The turns of a substrate Session: one at a time, so no turn supersedes, waits for or shares with another.
+
+    The Session's one active turn is serialised by the substrate's settled executor (a send while a turn runs is
+    refused), so there is nothing to gate here: ``turn`` takes no hold and cancels nothing, and ``shared`` and
+    ``exclusive`` hold nothing.
+    """
+
+    @asynccontextmanager
+    async def turn(
+        self, conversation: str, *, supersede: bool = False, request: str = "", exclusive: bool = True
+    ) -> AsyncGenerator[None, None]:
+        yield
+
+    def shared(self, conversation: str) -> Any:
+        return nullcontext()
+
+    def exclusive(self, conversation: str) -> Any:
+        return nullcontext()
+
+
 def request_key(text: str | None) -> str:
     """The form of a request's text in which a retry equals the request it retries: whitespace-normalised."""
     return " ".join((text or "").split())
@@ -250,7 +272,7 @@ def settle(
 
 async def run_turn(
     agent: "WFOAgent",
-    db_session: Session,
+    db_session: Session | None,
     *,
     thread: str,
     run_id: UUID,
@@ -266,14 +288,18 @@ async def run_turn(
 ) -> tuple[SearchState, str]:
     """Run the agent for one turn of ``thread``; the run's state and its answer.
 
-    The run is recorded, the conversation's earlier turns are replayed as its message history, and its
-    open form is continued. ``hitl`` says the caller can show a person an approval: a start needs one, and the
-    caller shows it when the run stops for it. ``approval`` is the person's decision on the start the thread
-    waits on: the run then goes on from that call, without a new message. The answer is the agent's prose
-    plus the deterministically rendered chart/table blocks. The caller snapshots the state.
+    The run is recorded in ``db_session`` (None: it is not recorded), the conversation's earlier turns are
+    replayed as its message history, and its open form is continued. ``hitl`` says the caller can show a person
+    an approval: a start needs one, and the caller shows it when the run stops for it. ``approval`` is the
+    person's decision on the start the thread waits on: the run then goes on from that call, without a new
+    message. The answer is the agent's prose plus the deterministically rendered chart/table blocks. The caller
+    snapshots the state.
 
     ``scratch`` is the conversation's scratch folder (see :mod:`orchestrator_agent.scratch`; its name is the
     conversation's id): the rows of the final tool round are saved there, and the answer names the files.
+
+    The run is bound to ``thread`` (``form_fill.ledger.bind_conversation``): a start ledger records the run's
+    approved start under it.
 
     ``deadline`` is the longest the run may take, in seconds (None: no limit). A run that reaches it, or
     that ends because the model returned nothing usable, answers with the results it has gathered, marked as
@@ -281,8 +307,9 @@ async def run_turn(
     """
     deps = new_deps(user_input=user_input)
     deps.state.run_id = run_id
-    db_session.add(AgentRunTable(run_id=run_id, thread_id=thread, agent_type=agent_type))
-    db_session.commit()
+    if db_session is not None:  # a backend without run records (the files of substrate mode) passes None
+        db_session.add(AgentRunTable(run_id=run_id, thread_id=thread, agent_type=agent_type))
+        db_session.commit()
 
     deps.state.hitl = hitl
     deps.state.form_fill = prior_state.form_fill if prior_state is not None else None
@@ -291,7 +318,7 @@ async def run_turn(
     # Multi-turn memory: the caller only needs to send the latest user turn.
     message_history = await off_loop(load_messages, prior_state.message_history if prior_state else [])
 
-    with bind_outbound_token(auth_token):
+    with bind_outbound_token(auth_token), bind_conversation(thread):
         output = await _run_model(agent, user_input, deps, message_history, on_artifact, approval, scratch, deadline)
     return deps.state, output
 
