@@ -11,6 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from datetime import datetime
 from enum import StrEnum
 from typing import Any
 from uuid import UUID, uuid4
@@ -21,6 +22,8 @@ from orchestrator.core.search.query.queries import Query
 from pydantic import BaseModel, ConfigDict, Field, SerializationInfo, field_serializer
 from pydantic_forms.core import FormFieldError
 from typing_extensions import TypedDict
+
+from orchestrator_agent.page import WfoPage
 
 # core's name for a subscription reference: the field of its ``ModifySubscriptionPage``, the first page of
 # every modify / terminate workflow.
@@ -86,6 +89,26 @@ class FormFillSession(BaseModel):
         return [page.model_dump(mode=info.mode, by_alias=True) for page in pages]
 
 
+class PageView(BaseModel):
+    """The thread's current view of the UI: a new number whenever the page the user reports changes."""
+
+    fingerprint: str
+    number: int = 1
+    since: str  # HH:MM, the agent's own clock; the client sends no time
+
+
+def next_view(previous: PageView | None, page: WfoPage | None) -> PageView | None:
+    """The view after a turn that reports ``page``: a new number when the page is not the one before."""
+    if page is None:
+        return previous
+    fingerprint = page.fingerprint()
+    if previous is not None and previous.fingerprint == fingerprint:
+        return previous
+    return PageView(
+        fingerprint=fingerprint, number=previous.number + 1 if previous else 1, since=datetime.now().strftime("%H:%M")
+    )
+
+
 class SearchState(BaseModel):
     """Agent state for search operations."""
 
@@ -99,6 +122,8 @@ class SearchState(BaseModel):
     message_history: list[dict[str, Any]] = Field(default_factory=list)
     owner: str | None = None  # the subject of the person the thread belongs to, on a route that binds threads (AG-UI)
     form_fill: FormFillSession | None = None
+    page: WfoPage | None = Field(default=None, exclude=True)  # the page the user is on this turn; never persisted
+    page_view: PageView | None = None  # which view of the page the thread is on, so "these" means the current one
     hitl: bool = Field(default=False, exclude=True)  # this turn's caller can show an approval (a start needs one)
     # The messages this turn's run produced (pydantic-ai's ``new_messages``, stamped with the run's id, so a trimmed
     # history does not hide them): what a save merges into a history that other turns extended meanwhile.

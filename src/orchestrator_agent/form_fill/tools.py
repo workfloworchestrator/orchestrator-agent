@@ -14,7 +14,7 @@
 """The form's tools: the handoff that opens a form, and the page tools the model fills it with.
 
 Deciding *that* a message asks to start a workflow, and *which* one, is the model's: it calls
-``start_workflow_form`` with a key from ``list_workflows``. One form is open at a time, and the start itself
+``start_workflow_form`` with a key from the current page or ``list_workflows``. One form is open at a time, and the start itself
 is never the model's (``skill``).
 
 The page tool set is the state. While a form is gathering, ``submit_page`` takes the current page's fields as its
@@ -61,12 +61,11 @@ CallCore = Callable[[RunContext[FormDeps]], CallTool]
 ANY_OBJECT = SchemaValidator(core_schema.dict_schema())
 
 SUBMIT_DESCRIPTION = (
-    "Submit the current page of the form. The parameters are the page's fields: fill them from what the person "
-    "said, translated into the values the schema takes, nothing invented. A required field must be given; an "
-    "optional one left out keeps its default. The orchestrator validates the page and answers: 'accepted' with "
-    "the next page (this tool's parameters then become that page's fields), 'rejected' with what is missing or "
-    "wrong (fix it from what the person said, or ask them), or 'complete' (the person is then asked to approve "
-    "the start; say nothing more)."
+    "Validate the current page without starting the workflow. For each field use the person's input or "
+    "the specific earlier result they referred to for that field. Never invent a value. Submit once all "
+    "required fields are known. Omitted optional fields keep their defaults. On 'accepted', fill the next "
+    "page using this tool's updated parameters. On 'rejected', correct the named fields or ask for missing "
+    "information. On 'complete', call start_workflow immediately for approval."
 )
 SEARCH_DESCRIPTION = (
     "Find the options of a field of the current page that some words fit: for a field whose description says "
@@ -115,7 +114,8 @@ def build_handoff_toolset(skill: FormFillSkill, call_core: CallCore) -> Function
     ) -> dict[str, Any]:
         """Open the input form of a workflow, to fill it with the person.
 
-        Pick ``workflow_key`` from ``list_workflows`` — exactly as listed — by target (create / modify /
+        For the start form on screen, use the exact key and optional subscription from the current page.
+        Otherwise pick ``workflow_key`` from ``list_workflows`` — exactly as listed — by target (create / modify /
         terminate) and the kind of thing the caller names. For a workflow on an existing subscription pass
         its ``subscription_id`` (from the request or earlier in the conversation): it fills the form's
         first page. The result is the first page to fill; from then on fill the form with the page tools

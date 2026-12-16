@@ -25,6 +25,7 @@ nav:
       - How the agent fits on top of Orchestrator Core: explanation/index.md
       - Authentication and authorization: explanation/auth.md
       - Tracing and observability: explanation/observability.md
+      - Page context: explanation/page-context.md
       - Understanding agent evaluations: explanation/evaluation.md
   - Reference:
       - Endpoints and protocols: reference/endpoints.md

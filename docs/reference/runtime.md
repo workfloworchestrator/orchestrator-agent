@@ -103,9 +103,10 @@ from the model-visible payload. See [Export delivery](endpoints.md#export-delive
 The model selects a workflow through the workflow plugin and fills its form with the person. Code keeps the form's
 state, and a workflow starts only after a person approved the start:
 
-1. **Open.** The model decides that a request starts a workflow and which one, from the list of workflows, and calls
-   `start_workflow_form` with the key of the workflow, plus a subscription id for a workflow on an existing
-   subscription. One form is open at a time.
+1. **Open.** The model selects a workflow from `list_workflows`. For a request to fill the form on screen, it
+   reads the [AG-UI page context](endpoints.md#page-context) with `current_page` and uses `form.workflow` and
+   the optional `form.subscriptionId`. In either case it calls `start_workflow_form` with `workflow_key` and,
+   when available, `subscription_id`. One form is open at a time.
 2. **Fill.** While a form is open the model has the page tools. `submit_page` takes the current page's fields as its
    parameters, from the JSON Schema Orchestrator Core gives for that page. `search_options` finds the options of a
    field with a long list. `restart_from_page` reopens an accepted page, and drops the pages after it because they

@@ -21,7 +21,9 @@ action is avoided.
 ## 2. Add the case to the dataset
 
 Append an item to the `cases` list in `wfo_search_dataset.yaml`. Give it a unique name, enter the request in `inputs`,
-and record the expected behavior in `metadata.curation_note`.
+and record the expected behavior in `metadata.curation_note`. For a conversation, use a list of messages in
+`inputs`. Set `turn` on a `ToolResultContains` check to verify what the agent learned on that turn, counting from 1.
+See `form-fill-from-earlier-lookups` for an example.
 
 For a product-count request, use:
 
@@ -56,8 +58,8 @@ If you need to verify the final answer automatically, add an evaluator for that 
 Restore the dataset's canonical serialization and refresh its schema:
 
 ```shell
-uv run python -c "from evaluators import ToolResultContains; from pydantic_evals import Dataset; \
-  d = Dataset[str, str].from_file('wfo_search_dataset.yaml', custom_evaluator_types=[ToolResultContains]); \
+uv run python -c "from evaluators import EvalInput, ToolResultContains; from pydantic_evals import Dataset; \
+  d = Dataset[EvalInput, str].from_file('wfo_search_dataset.yaml', custom_evaluator_types=[ToolResultContains]); \
   d.to_file('wfo_search_dataset.yaml', custom_evaluator_types=[ToolResultContains])"
 ```
 

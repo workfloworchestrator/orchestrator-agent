@@ -61,8 +61,9 @@ Example: *Export the last search results as CSV.*
 
 ## workflow
 
-Hands off a workflow start, whether it creates, modifies or terminates something, or runs a task. The agent lists the
-workflows, picks the right one and opens its form. It then fills the form with the user through the form-fill skill,
+Hands off a workflow start, whether it creates, modifies or terminates something, or runs a task. The agent selects
+the workflow from the catalogue or the [form on screen](../explanation/page-context.md).
+It then fills the form with the user through the form-fill skill,
 which asks for approval before it starts the process. The agent never starts a workflow on chat text alone. See
 [Start workflows from chat](https://workfloworchestrator.org/learn/orchestrator-agent/use-cases/workflows-from-chat/).
 

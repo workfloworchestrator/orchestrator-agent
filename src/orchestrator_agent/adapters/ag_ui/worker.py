@@ -73,12 +73,14 @@ from orchestrator_agent.adapters.ag_ui.interrupts import (
     words,
 )
 from orchestrator_agent.artifacts import ToolArtifact
+from orchestrator_agent.capabilities.page_context import PageContext
 from orchestrator_agent.form_fill import session as fs
 from orchestrator_agent.form_fill.start import NOT_APPROVED, REJECTED, pending_start
 from orchestrator_agent.mcp_client import bind_outbound_token
 from orchestrator_agent.offload import off_loop
+from orchestrator_agent.page import parse_page
 from orchestrator_agent.persistence import PostgresStatePersistence, StoredThread, dump_messages, load_messages
-from orchestrator_agent.state import SearchState
+from orchestrator_agent.state import SearchState, next_view
 
 if TYPE_CHECKING:
     from orchestrator_agent.agent import WFOAgent
@@ -265,6 +267,9 @@ class AGUIWorker:
         elif waiting is not None and (wrote := words(entries[0])) is not None:
             # They did not approve and wrote something: the model is told whose words those are.
             entries = [denial(waiting, f"{NOT_APPROVED} {wrote!r}")]
+        state.page = parse_page(run_input.context)
+        state.page_view = next_view(state.page_view, state.page)
+        page_capabilities = [PageContext()] if state.page is not None else None
         deps = StateDeps(state)
 
         # pydantic-ai builds the run's state from the input's state, and turns each resume entry into the
@@ -282,7 +287,9 @@ class AGUIWorker:
             """Stream AG-UI events, persist, and commit on completion."""
             try:
                 with bind_outbound_token(auth_token):
-                    event_stream = adapter.encode_stream(adapter.run_stream(deps=deps, message_history=history))
+                    event_stream = adapter.encode_stream(
+                        adapter.run_stream(deps=deps, message_history=history, capabilities=page_capabilities)
+                    )
                     async for event_str in event_stream:
                         yield event_str
                 # The state the run used (pydantic-ai rebuilds it from the run input); a stop is on it.
@@ -314,8 +321,9 @@ class AGUIWorker:
 
     @staticmethod
     def _raw_state(state: SearchState) -> dict[str, Any]:
-        """The state as the run input carries it, with the field of this turn that a snapshot leaves out."""
-        return {**state.model_dump(mode="json"), "hitl": state.hitl}
+        """The state as the run input carries it, with the fields of this turn that a snapshot leaves out."""
+        page = state.page.model_dump(by_alias=True) if state.page is not None else None
+        return {**state.model_dump(mode="json"), "hitl": state.hitl, "page": page}
 
     @staticmethod
     def _extract_user_input(run_input: RunAgentInput) -> str:

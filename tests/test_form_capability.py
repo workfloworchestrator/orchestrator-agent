@@ -10,12 +10,15 @@ os.environ.setdefault("DATABASE_URI", "postgresql://test:test@localhost:5432/tes
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, ToolDenied
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.ui import StateDeps
 
+from orchestrator_agent.capabilities.page_context import CURRENT_PAGE_TOOL, PageContext
 from orchestrator_agent.form_fill import FormFillCapability, FormFillSkill
+from orchestrator_agent.page import WfoPage
 from orchestrator_agent.state import SearchState
 from orchestrator_agent.tool_names import (
     CANCEL_FORM_TOOL,
@@ -116,6 +119,38 @@ async def _at_the_approval(core) -> tuple[SearchState, list[ModelMessage], str]:
 
 
 class TestTheModelFillsTheForm:
+    @pytest.mark.parametrize(
+        "key,target,kind,subscription",
+        [
+            ("create_demo_lightpath", "CREATE", "new_workflow", None),
+            ("modify_demo_lightpath", "MODIFY", "new_workflow", FakeCore.SUB),
+            ("terminate_demo_lightpath", "TERMINATE", "new_workflow", FakeCore.SUB),
+            ("task_validate_products", "SYSTEM", "new_task", None),
+        ],
+    )
+    async def test_open_the_displayed_form_with_the_key_from_current_page(self, key, target, kind, subscription):
+        core = FakeCore()
+        core.WORKFLOWS = [{**core.WORKFLOWS[0], "name": key, "target": target, "is_task": kind == "new_task"}]
+        if target == "TERMINATE":
+            core.pages = lambda inputs: [core.SUBSCRIPTION_PAGE]
+
+        form = {"workflow": key}
+        if subscription:
+            form["subscriptionId"] = subscription
+        page = WfoPage.model_validate_json(json.dumps({"v": 1, "page": kind, "form": form}))
+        state = SearchState(page=page)
+        script = Script(
+            _call(CURRENT_PAGE_TOOL),
+            _call(START_WORKFLOW_FORM_TOOL, workflow_key=key, subscription_id=subscription),
+            _text("Ready."),
+        )
+        result = await _agent(core, script).run("Fill this form", deps=StateDeps(state), capabilities=[PageContext()])
+        current, opened = _results(result.all_messages())
+        assert current["form"] == form
+        assert opened["workflow"] == state.form_fill.workflow_key == key
+        assert state.form_fill.page_inputs == ([{"subscription_id": subscription}] if subscription else [])
+        assert core.created == []
+
     async def test_without_a_form_the_model_has_the_handoff_only_and_no_form_instructions(self):
         script = Script(_text("719 subscriptions"))
         state = SearchState()

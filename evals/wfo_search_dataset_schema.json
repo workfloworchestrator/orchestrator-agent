@@ -37,8 +37,19 @@
           "title": "Name"
         },
         "inputs": {
-          "title": "Inputs",
-          "type": "string"
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "minItems": 2,
+              "type": "array"
+            }
+          ],
+          "title": "Inputs"
         },
         "metadata": {
           "anyOf": [
@@ -1425,8 +1436,18 @@
       "additionalProperties": false,
       "properties": {
         "ToolResultContains": {
-          "title": "Toolresultcontains",
-          "type": "string"
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          ],
+          "title": "Toolresultcontains"
         }
       },
       "required": [
@@ -2268,8 +2289,18 @@
       "additionalProperties": false,
       "properties": {
         "tool_name": {
-          "title": "Tool Name",
-          "type": "string"
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          ],
+          "title": "Tool Name"
         },
         "contains": {
           "items": {
@@ -2284,6 +2315,18 @@
           },
           "title": "Excludes",
           "type": "array"
+        },
+        "turn": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Turn"
         }
       },
       "required": [

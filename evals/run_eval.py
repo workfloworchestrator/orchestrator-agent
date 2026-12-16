@@ -26,7 +26,7 @@ from pathlib import Path
 from statistics import fmean
 from typing import NamedTuple
 
-from evaluators import ToolResultContains
+from evaluators import TURN_ATTRIBUTE, EvalInput, ToolResultContains
 from settings import EvalModel, eval_settings
 
 # The agent's AgentSettings reads the process environment at import time, so
@@ -47,6 +47,7 @@ Agent.instrument_all()
 
 from orchestrator_agent.agent import WFOAgent, build_agent, new_deps
 from orchestrator_agent.form_fill import build_form_fill_skill
+from orchestrator_agent.persistence import dump_messages, load_messages
 from orchestrator_agent.settings import AgentSettings
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
@@ -135,13 +136,25 @@ def failure_reasons(report: EvaluationReport) -> Counter[str]:
     return reasons
 
 
-def task_for(agent: WFOAgent) -> Callable[[str], Awaitable[str]]:
-    """The task under evaluation: one user turn of this agent against the real MCP toolset."""
+def task_for(agent: WFOAgent) -> Callable[[EvalInput], Awaitable[str]]:
+    """Run one conversation per attempt. Only the current request and completed turns reach the model."""
 
-    async def run_wfo_agent(question: str) -> str:
-        deps = new_deps(question)
+    async def run_wfo_agent(inputs: EvalInput) -> str:
+        questions = [inputs] if isinstance(inputs, str) else inputs
+        prior_state = None
         async with agent:
-            result = await agent.run(question, deps=deps)
+            for turn, question in enumerate(questions, start=1):
+                # Mirror run_turn: only the form and persisted history carry over between requests.
+                deps = new_deps(question)
+                if prior_state is not None:
+                    deps.state.form_fill = prior_state.form_fill
+                    deps.state.message_history = prior_state.message_history
+                history = load_messages(deps.state.message_history)
+                with trace.get_tracer(__name__).start_as_current_span("eval turn", attributes={TURN_ATTRIBUTE: turn}):
+                    result = await agent.run(question, deps=deps, message_history=history)
+                if turn < len(questions):
+                    deps.state.message_history = dump_messages(result.all_messages())
+                    prior_state = deps.state
         return str(result.output)
 
     return run_wfo_agent
@@ -196,12 +209,13 @@ def case_scores(report: EvaluationReport) -> dict[str, CaseScores]:
     crashed = crashes(report)
     runs: dict[str, list[CaseScores]] = defaultdict(list)
     for case in report.cases:
-        arguments, outcome = case.assertions.get("ArgumentCorrectness"), case.assertions.get("ToolResultContains")
+        arguments = case.assertions.get("ArgumentCorrectness")
+        outcomes = [result.value for result in case.assertions.values() if result.source.name == "ToolResultContains"]
         runs[case.source_case_name or case.name].append(
             CaseScores(
                 float(case.scores["TrajectoryMatch"].value),
                 None if arguments is None else float(arguments.value),
-                None if outcome is None else float(outcome.value),
+                float(all(outcomes)) if outcomes else None,
             )
         )
     return {
@@ -305,7 +319,7 @@ def compare_to_baseline(report: EvaluationReport, baseline: EvaluationReport, to
 
 
 def evaluate_model(
-    entry: EvalModel, dataset: Dataset[str, str], args: argparse.Namespace
+    entry: EvalModel, dataset: Dataset[EvalInput, str], args: argparse.Namespace
 ) -> tuple[EvaluationReport | None, list[str]]:
     """Run the dataset against one model, print its report notes, and return the report with its gate failures.
 
@@ -412,10 +426,10 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    dataset = Dataset[str, str].from_file(eval_settings.dataset_file, custom_evaluator_types=[ToolResultContains])
+    dataset = Dataset[EvalInput, str].from_file(eval_settings.dataset_file, custom_evaluator_types=[ToolResultContains])
     if args.cases:
         wanted = {name.strip() for name in args.cases.split(",")}
-        dataset = Dataset[str, str](
+        dataset = Dataset[EvalInput, str](
             name=dataset.name,
             cases=[c for c in dataset.cases if c.name in wanted],
             evaluators=dataset.evaluators,
