@@ -15,7 +15,8 @@ available data in `docker/core/seed.py`. If the request needs other data, extend
 stack with a fresh database before running the case.
 
 Choose checks for those requirements from the [evaluator reference](../reference/evals.md#evaluators). Use an exact
-sequence only when you need to reject other routes. Include a negative case when you also need to check that the
+sequence only when you need to reject other routes. When more than one route is right, list each of them with
+`AnyTrajectoryMatch`. Include a negative case when you also need to check that the
 action is avoided.
 
 ## 2. Add the case to the dataset
@@ -58,9 +59,10 @@ If you need to verify the final answer automatically, add an evaluator for that 
 Restore the dataset's canonical serialization and refresh its schema:
 
 ```shell
-uv run python -c "from evaluators import EvalInput, ToolResultContains; from pydantic_evals import Dataset; \
-  d = Dataset[EvalInput, str].from_file('wfo_search_dataset.yaml', custom_evaluator_types=[ToolResultContains]); \
-  d.to_file('wfo_search_dataset.yaml', custom_evaluator_types=[ToolResultContains])"
+uv run python -c "from evaluators import AnyTrajectoryMatch, EvalInput, ToolResultContains; from pydantic_evals import Dataset; \
+  types = [AnyTrajectoryMatch, ToolResultContains]; \
+  d = Dataset[EvalInput, str].from_file('wfo_search_dataset.yaml', custom_evaluator_types=types); \
+  d.to_file('wfo_search_dataset.yaml', custom_evaluator_types=types)"
 ```
 
 Run the case by its name, substituting yours if different:

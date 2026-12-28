@@ -78,6 +78,12 @@
           "items": {
             "anyOf": [
               {
+                "$ref": "#/$defs/short_spec_AnyTrajectoryMatch"
+              },
+              {
+                "$ref": "#/$defs/spec_AnyTrajectoryMatch"
+              },
+              {
                 "$ref": "#/$defs/short_spec_ToolResultContains"
               },
               {
@@ -1263,7 +1269,6 @@
       "type": "object"
     },
     "ToolOrOutput": {
-      "additionalProperties": false,
       "description": "Restricts function tools while keeping output tools and direct text/image output available.\n\nUse this when you want to control which function tools the model can use\nin an agent run while still allowing all output tools and direct text/image output.\nA plain list instead forces a call to one of the named function and/or output tools.\n\nSee the [Tool Choice guide](../tools-advanced.md#tool-choice) for examples.",
       "properties": {
         "function_tools": {
@@ -1278,6 +1283,26 @@
         "function_tools"
       ],
       "title": "ToolOrOutput",
+      "type": "object"
+    },
+    "short_spec_AnyTrajectoryMatch": {
+      "additionalProperties": false,
+      "properties": {
+        "AnyTrajectoryMatch": {
+          "items": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": "Anytrajectorymatch",
+          "type": "array"
+        }
+      },
+      "required": [
+        "AnyTrajectoryMatch"
+      ],
+      "title": "short_spec_AnyTrajectoryMatch",
       "type": "object"
     },
     "short_spec_Contains": {
@@ -1471,6 +1496,19 @@
         "TrajectoryMatch"
       ],
       "title": "short_spec_TrajectoryMatch",
+      "type": "object"
+    },
+    "spec_AnyTrajectoryMatch": {
+      "additionalProperties": false,
+      "properties": {
+        "AnyTrajectoryMatch": {
+          "$ref": "#/$defs/spec_params_AnyTrajectoryMatch"
+        }
+      },
+      "required": [
+        "AnyTrajectoryMatch"
+      ],
+      "title": "spec_AnyTrajectoryMatch",
       "type": "object"
     },
     "spec_ArgumentCorrectness": {
@@ -1679,6 +1717,35 @@
         "TrajectoryMatch"
       ],
       "title": "spec_TrajectoryMatch",
+      "type": "object"
+    },
+    "spec_params_AnyTrajectoryMatch": {
+      "additionalProperties": false,
+      "properties": {
+        "expected_trajectories": {
+          "items": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": "Expected Trajectories",
+          "type": "array"
+        },
+        "order": {
+          "enum": [
+            "exact",
+            "in_order",
+            "any_order"
+          ],
+          "title": "Order",
+          "type": "string"
+        }
+      },
+      "required": [
+        "expected_trajectories"
+      ],
+      "title": "spec_params_AnyTrajectoryMatch",
       "type": "object"
     },
     "spec_params_ArgumentCorrectness": {
@@ -2402,6 +2469,12 @@
       "default": [],
       "items": {
         "anyOf": [
+          {
+            "$ref": "#/$defs/short_spec_AnyTrajectoryMatch"
+          },
+          {
+            "$ref": "#/$defs/spec_AnyTrajectoryMatch"
+          },
           {
             "$ref": "#/$defs/short_spec_ToolResultContains"
           },

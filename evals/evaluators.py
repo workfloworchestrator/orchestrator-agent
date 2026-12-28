@@ -1,7 +1,8 @@
 """Custom evaluators for the golden set.
 
-``TrajectoryMatch`` and ``ArgumentCorrectness`` judge the route the agent took. ``ToolResultContains`` judges what the
-route produced, so a run that reaches the right data by a different route is not marked down for it.
+``TrajectoryMatch`` and ``ArgumentCorrectness`` judge the route the agent took. ``AnyTrajectoryMatch`` does so for a
+case with several accepted routes. ``ToolResultContains`` judges what the route produced, so a run that reaches the
+right data by a different route is not marked down for it.
 """
 
 import json
@@ -9,7 +10,13 @@ from dataclasses import dataclass, field
 from typing import Annotated
 
 from pydantic import Field, PositiveInt
-from pydantic_evals.evaluators import EvaluationReason, Evaluator, EvaluatorContext
+from pydantic_evals.evaluators import (
+    EvaluationReason,
+    Evaluator,
+    EvaluatorContext,
+    TrajectoryMatch,
+    TrajectoryOrder,
+)
 
 EvalInput = str | Annotated[list[str], Field(min_length=2)]
 TURN_ATTRIBUTE = "eval.turn"
@@ -31,6 +38,24 @@ def _compact(recorded: object) -> str:
         return _compact(json.loads(recorded))
     except ValueError:
         return recorded
+
+
+@dataclass(repr=False)
+class AnyTrajectoryMatch(Evaluator[object, object, object]):
+    """``TrajectoryMatch`` against each accepted route, keeping the best score.
+
+    Reported as ``TrajectoryMatch``, so reports and baselines read the same whichever of the two a case uses.
+    """
+
+    expected_trajectories: list[list[str]]
+    order: TrajectoryOrder = "in_order"
+
+    def get_default_evaluation_name(self) -> str:
+        return TrajectoryMatch.get_serialization_name()
+
+    def evaluate(self, ctx: EvaluatorContext[object, object, object]) -> EvaluationReason:
+        results = [TrajectoryMatch(route, order=self.order).evaluate(ctx) for route in self.expected_trajectories]
+        return max(results, key=lambda result: float(result.value))
 
 
 @dataclass(repr=False)

@@ -25,6 +25,7 @@ command used after editing cases.
 | --- | --- |
 | `TrajectoryMatch(order='exact')` | The tool-call sequence, exactly. Used where one route is right, including negative examples with an empty expected trajectory |
 | `TrajectoryMatch(order='in_order')` | F1 over the longest common subsequence, so a rule-consistent detour earns partial credit |
+| `AnyTrajectoryMatch` | `TrajectoryMatch` against each route listed in `expected_trajectories`, in the given `order` (default `in_order`); the best score counts. Used where more than one route is right. Reported under the name `TrajectoryMatch` |
 | `ArgumentCorrectness(match_mode='subset')` | Expected top-level arguments of one call; expected nested values must match in full. The default occurrence is the first successful call |
 | `ToolResultContains` | The last successful call among the named tools returned every expected string and none of the excluded ones in compact JSON. Optional `turn` limits the check to one user turn, counting from 1. The outcome column requires every result check to pass. |
 | `HasMatchingSpan` | Checks the recorded spans. In `form-fill-from-earlier-lookups`, the `NoRepeatedLookup` assertion in the saved report flags a fresh lookup on the third turn, separately from the form outcome. |
