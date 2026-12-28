@@ -26,7 +26,7 @@ from pathlib import Path
 from statistics import fmean
 from typing import NamedTuple
 
-from evaluators import TURN_ATTRIBUTE, EvalInput, ToolResultContains
+from evaluators import TURN_ATTRIBUTE, AnyTrajectoryMatch, EvalInput, ToolResultContains
 from settings import EvalModel, eval_settings
 
 # The agent's AgentSettings reads the process environment at import time, so
@@ -426,7 +426,9 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    dataset = Dataset[EvalInput, str].from_file(eval_settings.dataset_file, custom_evaluator_types=[ToolResultContains])
+    dataset = Dataset[EvalInput, str].from_file(
+        eval_settings.dataset_file, custom_evaluator_types=[AnyTrajectoryMatch, ToolResultContains]
+    )
     if args.cases:
         wanted = {name.strip() for name in args.cases.split(",")}
         dataset = Dataset[EvalInput, str](

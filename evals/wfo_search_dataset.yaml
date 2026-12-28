@@ -7,12 +7,15 @@ cases:
     failure_modes:
     - fuzzy-search
     curation_note: Plain descriptive request; one fuzzy/semantic search, no filters
-      needed.
+      needed. Nothing in the words says whether they are a field value or text, so
+      checking the filter fields before the search is accepted too.
   expected_output: null
   evaluators:
-  - TrajectoryMatch:
-      expected_trajectory:
-      - search
+  - AnyTrajectoryMatch:
+      expected_trajectories:
+      - - search
+      - - discover_filter_paths
+        - search
       order: exact
   - ArgumentCorrectness:
       tool_name: search
@@ -29,13 +32,16 @@ cases:
     failure_modes:
     - structured-filters
     curation_note: A concrete dimension (status) must become a structured filter,
-      and filter paths must come from discover_filter_paths, never guessed. in_order
-      tolerates an extra get_valid_operators check at a small precision cost.
+      and filter paths must come from discover_filter_paths, never guessed. Checking
+      the operators of the discovered path before filtering is accepted too.
   expected_output: null
   evaluators:
-  - TrajectoryMatch:
-    - discover_filter_paths
-    - search
+  - AnyTrajectoryMatch:
+    - - discover_filter_paths
+      - search
+    - - discover_filter_paths
+      - get_valid_operators
+      - search
   - ArgumentCorrectness:
       tool_name: discover_filter_paths
       expected_arguments:
@@ -101,12 +107,16 @@ cases:
     - structured-filters
     curation_note: '"Show me" with a quantity as its object is a count, not a search:
       the request is for a number about the subscriptions, not for the subscriptions
-      themselves. The status is a structured filter, so its path is discovered first.'
+      themselves. The status is a structured filter, so its path is discovered first;
+      checking its operators before filtering is accepted too.'
   expected_output: null
   evaluators:
-  - TrajectoryMatch:
-    - discover_filter_paths
-    - aggregate
+  - AnyTrajectoryMatch:
+    - - discover_filter_paths
+      - aggregate
+    - - discover_filter_paths
+      - get_valid_operators
+      - aggregate
   - ArgumentCorrectness:
       tool_name: aggregate
       expected_arguments:
@@ -217,13 +227,17 @@ cases:
     failure_modes:
     - export
     curation_note: Explicit "export as CSV" sanctions export_query, after the search
-      that produces the query to export.
+      that produces the query to export. Checking the filter fields before the search
+      is accepted too.
   expected_output: null
   evaluators:
-  - TrajectoryMatch:
-      expected_trajectory:
-      - search
-      - export_query
+  - AnyTrajectoryMatch:
+      expected_trajectories:
+      - - search
+        - export_query
+      - - discover_filter_paths
+        - search
+        - export_query
       order: exact
   - ArgumentCorrectness:
       tool_name: search
@@ -242,14 +256,18 @@ cases:
     curation_note: Only the export is named and no query exists yet, so the search
       that produces the query comes first, in the same turn, with the status as a
       structured filter. Stopping after the search leaves the person without the file
-      they asked for.
+      they asked for. Checking the operators of the discovered path is accepted too.
   expected_output: null
   evaluators:
-  - TrajectoryMatch:
-      expected_trajectory:
-      - discover_filter_paths
-      - search
-      - export_query
+  - AnyTrajectoryMatch:
+      expected_trajectories:
+      - - discover_filter_paths
+        - search
+        - export_query
+      - - discover_filter_paths
+        - get_valid_operators
+        - search
+        - export_query
       order: exact
   - ArgumentCorrectness:
       tool_name: search
@@ -284,12 +302,16 @@ cases:
     - export
     - structured-filters
     curation_note: '"Show me" is viewing, explicitly not an export; a trajectory ending
-      in export_query loses precision here.'
+      in export_query loses precision here. Checking the operators of the discovered
+      path is accepted too.'
   expected_output: null
   evaluators:
-  - TrajectoryMatch:
-    - discover_filter_paths
-    - search
+  - AnyTrajectoryMatch:
+    - - discover_filter_paths
+      - search
+    - - discover_filter_paths
+      - get_valid_operators
+      - search
   - ToolResultContains:
       tool_name: search
       contains:

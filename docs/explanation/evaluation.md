@@ -114,7 +114,8 @@ final-answer correctness, general multi-turn reliability, the approval of a work
 start, or successful execution through a client and its protocol adapter. Those need additional evals, integration tests or manual acceptance checks appropriate to the claim.
 
 The call budget constrains tool use, but the gates are not cost or latency acceptance criteria. The suite also has no
-separate comprehensive prompt-rule evaluator or support for declaring multiple equally valid golden routes per case.
+separate comprehensive prompt-rule evaluator. A case can list several accepted routes, but only those its author
+thought of: a valid route that is not listed still scores as a miss.
 
 Production observations remain useful even after a benchmark passes. Traces can expose requests and failure modes
 that the dataset lacks; reviewed examples can then become future cases. [Tracing and observability](observability.md)

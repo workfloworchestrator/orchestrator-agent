@@ -52,6 +52,7 @@ to prepare a workflow on the third turn.
 | --- | --- |
 | `TrajectoryMatch(order='exact')` | The tool-call sequence, byte-for-byte (binary). Used where exactly one route is right — including negative examples with an empty expected trajectory. |
 | `TrajectoryMatch(order='in_order')` | F1 over the longest common subsequence — partial credit where a rule-consistent detour exists (e.g. `get_valid_operators` before a filtered search). |
+| `AnyTrajectoryMatch` | `TrajectoryMatch` against each route in `expected_trajectories`, keeping the best score — for a case where more than one route is right (e.g. a filter-field check before a text search). Reported as `TrajectoryMatch`. |
 | `ArgumentCorrectness(match_mode='subset')` | The prompt-influenced arguments of one call: entity type, identifiers passed through verbatim. |
 | `ToolResultContains` | The last successful result among the named tools, optionally within a specific turn (counting from 1). All result checks must pass for the case outcome to pass. |
 | `HasMatchingSpan` | Checks for a matching span. The saved report shows `NoRepeatedLookup` separately from the form outcome. |
@@ -67,9 +68,10 @@ The file is kept in pydantic-evals' canonical serialized form: the
 round-trip the file to restore canonical form and refresh the schema:
 
 ```bash
-uv run python -c "from evaluators import EvalInput, ToolResultContains; from pydantic_evals import Dataset; \
-  d = Dataset[EvalInput, str].from_file('wfo_search_dataset.yaml', custom_evaluator_types=[ToolResultContains]); \
-  d.to_file('wfo_search_dataset.yaml', custom_evaluator_types=[ToolResultContains])"
+uv run python -c "from evaluators import AnyTrajectoryMatch, EvalInput, ToolResultContains; from pydantic_evals import Dataset; \
+  types = [AnyTrajectoryMatch, ToolResultContains]; \
+  d = Dataset[EvalInput, str].from_file('wfo_search_dataset.yaml', custom_evaluator_types=types); \
+  d.to_file('wfo_search_dataset.yaml', custom_evaluator_types=types)"
 ```
 
 Tool calls are read from the
@@ -82,8 +84,6 @@ Kept out until needed, as custom evaluators when they come:
 
 - **Prompt-rule compliance** (no bare search, discover-before-filter, export
   only with a query) — deterministic checks derived from this agent's prompt.
-- **Alternate golden routes** — `in_order` covers today's cases; a
-  best-of-routes evaluator is ~15 lines when a case truly needs it.
 - **Paired-bootstrap significance testing** — the statistically rigorous
   comparator; the committed-baseline comparison below uses a plain tolerance
   instead until noise proves it insufficient.
